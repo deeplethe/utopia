@@ -374,6 +374,7 @@ async fn run(state: &AppState, document_id: Uuid, proposer: Proposer) -> anyhow:
             .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot extract"))?;
         Some(
             llm_util::chat_client(settings)
+                .map(|client| state.observed(client, doc.kb_id))
                 .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot extract"))?,
         )
     };

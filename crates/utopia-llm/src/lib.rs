@@ -680,20 +680,37 @@ impl LlmClient {
         messages: &[ChatMessage],
         temperature: Option<f32>,
     ) -> anyhow::Result<String> {
+        let (content, _) = self
+            .observed(
+                call_label(messages),
+                self.chat_once(messages, temperature),
+                |(_, usage)| Some(*usage),
+            )
+            .await?;
+        Ok(content)
+    }
+
+    /// One record per call, however many retries the call made inside.
+    async fn observed<T>(
+        &self,
+        task: String,
+        call: impl std::future::Future<Output = anyhow::Result<T>>,
+        usage_of: impl FnOnce(&T) -> Option<Usage>,
+    ) -> anyhow::Result<T> {
         let started = std::time::Instant::now();
-        let result = self.chat_once(messages, temperature).await;
+        let result = call.await;
         if let Some(observer) = &self.observer {
             observer(&CallRecord {
                 model: self.model.clone(),
-                task: call_label(messages),
+                task,
                 duration: started.elapsed(),
                 outcome: result
                     .as_ref()
                     .map_or_else(|err| error_class(err), |_| "ok"),
-                usage: result.as_ref().ok().map(|(_, usage)| *usage),
+                usage: result.as_ref().ok().and_then(usage_of),
             });
         }
-        result.map(|(content, _)| content)
+        result
     }
 
     async fn chat_once(
@@ -736,12 +753,7 @@ impl LlmClient {
         };
         let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
         log_usage(&self.model, &call_label(messages), &body);
-        let usage = Usage {
-            prompt_tokens: body["usage"]["prompt_tokens"].as_u64().unwrap_or_default(),
-            completion_tokens: body["usage"]["completion_tokens"]
-                .as_u64()
-                .unwrap_or_default(),
-        };
+        let usage = usage_in(&body).unwrap_or_default();
         body["choices"][0]["message"]["content"]
             .as_str()
             .map(|s| (strip_reasoning(s).to_string(), usage))
@@ -761,6 +773,19 @@ impl LlmClient {
     /// `reasoning_content`）读都不读；`<think>` 混在 content 里的那种照旧由
     /// [`strip_reasoning`] 切掉。
     pub async fn chat_at_streaming(
+        &self,
+        messages: &[ChatMessage],
+        temperature: Option<f32>,
+    ) -> anyhow::Result<Reply> {
+        self.observed(
+            call_label(messages),
+            self.chat_streaming_once(messages, temperature),
+            |reply| reply.usage,
+        )
+        .await
+    }
+
+    async fn chat_streaming_once(
         &self,
         messages: &[ChatMessage],
         temperature: Option<f32>,
@@ -1079,6 +1104,22 @@ impl LlmClient {
         tools: Option<&serde_json::Value>,
         tool_choice: Option<&serde_json::Value>,
     ) -> anyhow::Result<AssistantTurn> {
+        let (turn, _) = self
+            .observed(
+                "tools".to_string(),
+                self.chat_tools_once(messages, tools, tool_choice),
+                |(_, usage)| *usage,
+            )
+            .await?;
+        Ok(turn)
+    }
+
+    async fn chat_tools_once(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&serde_json::Value>,
+        tool_choice: Option<&serde_json::Value>,
+    ) -> anyhow::Result<(AssistantTurn, Option<Usage>)> {
         let resp = self.post_tools(messages, tools, tool_choice, false).await?;
         let body: serde_json::Value = resp.json().await.map_err(Unreachable)?;
         let msg = &body["choices"][0]["message"];
@@ -1108,14 +1149,15 @@ impl LlmClient {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(AssistantTurn {
+        let turn = AssistantTurn {
             content,
             reasoning_content: msg["reasoning_content"].as_str().map(String::from),
             tool_calls,
             finish_reason: body["choices"][0]["finish_reason"]
                 .as_str()
                 .map(String::from),
-        })
+        };
+        Ok((turn, usage_in(&body)))
     }
 
     /// 工具对话（流式）：正文增量即时产出，工具调用按 OpenAI 协议的
@@ -1289,6 +1331,15 @@ impl LlmClient {
 
     /// 批量 embedding。
     pub async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let (vectors, _) = self
+            .observed("embed".to_string(), self.embed_once(texts), |(_, usage)| {
+                *usage
+            })
+            .await?;
+        Ok(vectors)
+    }
+
+    async fn embed_once(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, Option<Usage>)> {
         let resp = self
             .request("/embeddings")
             .json(&json!({ "model": self.model, "input": texts }))
@@ -1315,7 +1366,7 @@ impl LlmClient {
                 .collect();
             out.push(v);
         }
-        Ok(out)
+        Ok((out, usage_in(&body)))
     }
 }
 
@@ -1389,6 +1440,16 @@ fn call_label(messages: &[ChatMessage]) -> String {
             }
         })
         .collect()
+}
+
+fn usage_in(body: &serde_json::Value) -> Option<Usage> {
+    let prompt_tokens = body["usage"]["prompt_tokens"].as_u64()?;
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens: body["usage"]["completion_tokens"]
+            .as_u64()
+            .unwrap_or_default(),
+    })
 }
 
 fn log_usage(model: &str, call: &str, body: &serde_json::Value) {
@@ -3880,6 +3941,78 @@ data: [DONE]
     }
 
     #[tokio::test]
+    async fn a_successful_tool_call_reports_ok_and_its_token_counts_to_the_observer() {
+        let reply = r#"{"choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7}}"#;
+        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+
+        client.chat_tools_with(&[], None, None).await.unwrap();
+
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: "tools".to_string(),
+                duration: Duration::ZERO,
+                outcome: "ok",
+                usage: Some(Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7
+                }),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_embed_reports_ok_and_its_prompt_tokens_to_the_observer() {
+        let reply = r#"{"data":[{"index":0,"embedding":[0.5,0.25]}],"usage":{"prompt_tokens":5,"total_tokens":5}}"#;
+        let (addr, _server) = an_http_response("200 OK", "application/json", reply).await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+
+        client.embed(&["hi".to_string()]).await.unwrap();
+
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: "embed".to_string(),
+                duration: Duration::ZERO,
+                outcome: "ok",
+                usage: Some(Usage {
+                    prompt_tokens: 5,
+                    completion_tokens: 0
+                }),
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn a_rate_limited_chat_reports_rate_limited_and_no_tokens_to_the_observer() {
         let (addr, _server) =
             an_http_response("429 Too Many Requests", "text/plain", "slow down").await;
@@ -3913,6 +4046,47 @@ data: [DONE]
                 duration: Duration::ZERO,
                 outcome: "rate_limited",
                 usage: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_streamed_chat_reports_ok_and_its_token_counts_to_the_observer() {
+        let sse = content_frame("hello")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+
+        client.chat_at_streaming(&messages, None).await.unwrap();
+
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: call_label(&messages),
+                duration: Duration::ZERO,
+                outcome: "ok",
+                usage: Some(Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7
+                }),
             }]
         );
     }

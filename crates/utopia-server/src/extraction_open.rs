@@ -1083,6 +1083,7 @@ pub(crate) async fn run_open(
     // 字面相等，抽取照常
     let embed = settings
         .and_then(crate::llm_util::embed_client)
+        .map(|client| state.observed(client, kb_id))
         .filter(|_| !identity);
     // 文档自己说到的日期（0064 决定 1）：每一块报上来的，连它所在的标题路径。块与块之间
     // 不传——一条日期管到哪，看的是它自己那一块正文里的标题，块并行抽的时候照样成立（#588）
