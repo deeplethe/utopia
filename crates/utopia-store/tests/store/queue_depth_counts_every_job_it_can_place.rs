@@ -120,3 +120,54 @@ async fn a_job_whose_kb_id_is_not_a_uuid_does_not_break_the_count() -> anyhow::R
     };
     check(make, [(0, "queued", 1, at("2020-01-01"))]).await
 }
+
+#[tokio::test]
+async fn a_finished_job_finds_its_base_the_way_the_queue_does() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let [org, ws, kb, doc, source] = [(); 5].map(|_| Uuid::now_v7());
+    sqlx::query(
+        "WITH o AS (INSERT INTO organizations (id, name) VALUES ($1, 'base-of-test')),
+              w AS (INSERT INTO workspaces (id, org_id, name) VALUES ($2, $1, 'base-of-test')),
+              k AS (INSERT INTO knowledge_bases (id, workspace_id, name) VALUES ($3, $2, 'base-of-test')),
+              s AS (INSERT INTO sources (id, kb_id, name) VALUES ($4, $3, 'base-of-test'))
+         INSERT INTO documents (id, kb_id, filename, sha256) VALUES ($5, $3, 'q.txt', 'q')",
+    )
+    .bind(org)
+    .bind(ws)
+    .bind(kb)
+    .bind(source)
+    .bind(doc)
+    .execute(&pool)
+    .await?;
+    let run = async {
+        let payloads = [
+            json!({ "kb_id": kb }),
+            json!({ "document_id": doc }),
+            json!({ "source_id": source }),
+            json!({ "kb_id": "not-a-uuid" }),
+        ];
+        let mut bases = Vec::new();
+        for payload in payloads {
+            let job = jobs::Job {
+                id: 0,
+                kind: "noop".into(),
+                payload,
+                attempts: 1,
+                max_attempts: 3,
+                locked_at: at("2020-01-01"),
+            };
+            bases.push(jobs::base_of(&pool, &job).await?);
+        }
+        Ok::<_, anyhow::Error>(bases)
+    }
+    .await;
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await;
+    assert_eq!(run?, vec![Some(kb), Some(kb), Some(kb), None]);
+    Ok(())
+}

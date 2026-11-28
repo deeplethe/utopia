@@ -47,6 +47,7 @@ pub struct AppState {
     /// 运行期只有建向量索引用它，用完即关（`vector_index::build_as_owner`，#1120）
     pub owner_database_url: Option<String>,
     pub model_calls: Option<crate::telemetry::ModelCallMetrics>,
+    pub jobs: Option<crate::telemetry::JobMetrics>,
 }
 
 impl AppState {
@@ -83,6 +84,7 @@ impl AppState {
             live: Arc::new(crate::live::Registry::default()),
             owner_database_url: cfg.migration_url.clone(),
             model_calls: None,
+            jobs: None,
         }
     }
 

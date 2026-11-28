@@ -203,6 +203,9 @@ async fn main() -> anyhow::Result<()> {
     state.model_calls = telemetry
         .as_ref()
         .map(|telemetry| telemetry::ModelCallMetrics::new(&telemetry.meter()));
+    state.jobs = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 
@@ -227,6 +230,7 @@ async fn main() -> anyhow::Result<()> {
         move |job| {
             let st = worker_state.clone();
             async move {
+                let started = std::time::Instant::now();
                 // 任务失败时看一眼是不是模型端点连不上——那是系统级故障，
                 // 而现在它只会留在 jobs.last_error 里，没有任何界面看得到
                 //
@@ -238,8 +242,26 @@ async fn main() -> anyhow::Result<()> {
                         true => e.context(utopia_core::Terminal),
                         false => e,
                     });
+                let duration = started.elapsed();
                 if let Err(e) = &result {
                     alerting::observe_job_failure(&st, &job, e).await;
+                }
+                if let Some(metrics) = &st.jobs {
+                    let kb = utopia_store::jobs::base_of(&st.pool, &job)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "job metrics: base lookup failed");
+                            None
+                        });
+                    telemetry::record_job_outcome(
+                        metrics,
+                        &telemetry::JobOutcome {
+                            kind: &job.kind,
+                            kb,
+                            outcome: utopia_store::jobs::outcome_label(&job, &result),
+                            duration,
+                        },
+                    );
                 }
                 result
             }

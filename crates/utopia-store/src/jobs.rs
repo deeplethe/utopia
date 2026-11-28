@@ -351,21 +351,34 @@ pub struct QueueDepthRow {
     pub oldest: chrono::DateTime<chrono::Utc>,
 }
 
+/// The base a job belongs to, from the ids in its payload; text-compared so a malformed id places nothing.
+const BASE_OF_JOB: &str = "COALESCE(k.id, d.kb_id, s.kb_id)";
+const BASE_OF_JOB_JOINS: &str = "LEFT JOIN knowledge_bases k ON k.id::text = j.payload->>'kb_id'
+           LEFT JOIN documents d ON d.id::text = j.payload->>'document_id'
+           LEFT JOIN sources s ON s.id::text = j.payload->>'source_id'";
+
 /// Queued and running jobs counted per base, lane and status in one query.
 pub async fn queue_depth_by_base(pool: &PgPool) -> AppResult<Vec<QueueDepthRow>> {
-    Ok(sqlx::query_as(
-        "SELECT COALESCE(k.id, d.kb_id, s.kb_id) AS kb_id,
+    let sql = format!(
+        "SELECT {BASE_OF_JOB} AS kb_id,
                 job_priority(j.kind) AS lane, j.status, count(*) AS count,
                 min(j.run_at) AS oldest
            FROM jobs j
-           LEFT JOIN knowledge_bases k ON k.id::text = j.payload->>'kb_id'
-           LEFT JOIN documents d ON d.id::text = j.payload->>'document_id'
-           LEFT JOIN sources s ON s.id::text = j.payload->>'source_id'
+           {BASE_OF_JOB_JOINS}
           WHERE j.status = 'running' OR (j.status = 'queued' AND j.run_at <= now())
-          GROUP BY 1, 2, 3",
-    )
-    .fetch_all(pool)
-    .await?)
+          GROUP BY 1, 2, 3"
+    );
+    Ok(sqlx::query_as(&sql).fetch_all(pool).await?)
+}
+
+/// The base one finished job belongs to, by the rule `queue_depth_by_base` uses.
+pub async fn base_of(pool: &PgPool, job: &Job) -> AppResult<Option<Uuid>> {
+    let sql =
+        format!("SELECT {BASE_OF_JOB} FROM (SELECT $1::jsonb AS payload) j {BASE_OF_JOB_JOINS}");
+    Ok(sqlx::query_scalar(&sql)
+        .bind(&job.payload)
+        .fetch_one(pool)
+        .await?)
 }
 
 /// 一个任务此刻的样子，给「我刚排下去的那件事跑完了没」这个问题用（0051）。
@@ -465,6 +478,19 @@ fn deferred_retry_secs(retry_in: std::time::Duration) -> i64 {
     }
 }
 
+/// 遥测标签：worker 会写回的结果，取值 "ok" | "retry" | "failed"。
+pub fn outcome_label(job: &Job, result: &anyhow::Result<()>) -> &'static str {
+    match JobOutcome::of(job, result) {
+        JobOutcome::Done => "ok",
+        JobOutcome::Failed {
+            backoff_secs: None,
+            deferred_secs: None,
+            ..
+        } => "failed",
+        JobOutcome::Failed { .. } => "retry",
+    }
+}
+
 enum JobOutcome {
     Done,
     Failed {
@@ -475,6 +501,13 @@ enum JobOutcome {
 }
 
 impl JobOutcome {
+    fn of(job: &Job, result: &anyhow::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(err) => Self::failed(job, err),
+        }
+    }
+
     fn failed(job: &Job, err: &anyhow::Error) -> Self {
         let terminal = utopia_core::is_terminal(err);
         // Terminal 优先；结果写回重试沿用同一分类和完整错误原文。
@@ -697,13 +730,10 @@ where
                         }
                     };
                     let completed_at = Utc::now();
-                    let outcome = match result {
-                        Ok(()) => JobOutcome::Done,
-                        Err(e) => {
-                            tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
-                            JobOutcome::failed(&job, &e)
-                        }
-                    };
+                    if let Err(e) = &result {
+                        tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
+                    }
+                    let outcome = JobOutcome::of(&job, &result);
                     persist_with_retry(&pool, &job, &outcome, completed_at).await;
                     running.fetch_sub(1, Ordering::Relaxed);
                 });
@@ -731,8 +761,33 @@ mod claim_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{deferred_retry_secs, retry_delay};
+    use super::{deferred_retry_secs, outcome_label, retry_delay, Job};
     use std::time::Duration;
+
+    fn job_on_attempt(attempts: i32) -> Job {
+        Job {
+            id: 1,
+            kind: "extract".to_string(),
+            payload: serde_json::Value::Null,
+            attempts,
+            max_attempts: 3,
+            locked_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_job_result_names_the_outcome_the_worker_persists() {
+        let labels = [
+            outcome_label(&job_on_attempt(1), &Ok(())),
+            outcome_label(&job_on_attempt(1), &Err(anyhow::anyhow!("blip"))),
+            outcome_label(&job_on_attempt(3), &Err(anyhow::anyhow!("blip"))),
+            outcome_label(
+                &job_on_attempt(1),
+                &Err(anyhow::anyhow!("no balance").context(utopia_core::Terminal)),
+            ),
+        ];
+        assert_eq!(labels, ["ok", "retry", "failed", "failed"]);
+    }
 
     /// 退避照旧：30s、120s、270s，第三次之后放弃。
     #[test]

@@ -192,12 +192,50 @@ pub fn observe_model_calls(metrics: ModelCallMetrics, kb: Uuid) -> utopia_llm::C
     })
 }
 
+#[derive(Clone)]
+pub struct JobMetrics {
+    completed: Counter<u64>,
+    duration: Histogram<f64>,
+}
+
+impl JobMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            completed: meter.u64_counter("utopia.jobs.completed").build(),
+            duration: meter
+                .f64_histogram("utopia.jobs.duration")
+                .with_unit("s")
+                .build(),
+        }
+    }
+}
+
+pub struct JobOutcome<'a> {
+    pub kind: &'a str,
+    pub kb: Option<Uuid>,
+    pub outcome: &'a str,
+    pub duration: std::time::Duration,
+}
+
+pub fn record_job_outcome(metrics: &JobMetrics, job: &JobOutcome) {
+    let attributes = [
+        KeyValue::new("kind", job.kind.to_string()),
+        KeyValue::new("kb", base_label(job.kb)),
+        KeyValue::new("outcome", job.outcome.to_string()),
+    ];
+    metrics.completed.add(1, &attributes);
+    metrics
+        .duration
+        .record(job.duration.as_secs_f64(), &attributes);
+}
+
+fn base_label(kb: Option<Uuid>) -> String {
+    kb.map_or_else(|| "none".to_string(), |id| id.to_string())
+}
+
 fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
-    let base = row
-        .kb_id
-        .map_or_else(|| "none".to_string(), |id| id.to_string());
     [
-        KeyValue::new("kb", base),
+        KeyValue::new("kb", base_label(row.kb_id)),
         KeyValue::new("lane", row.lane.to_string()),
         KeyValue::new("status", row.status.clone()),
     ]
@@ -207,7 +245,8 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 mod tests {
     use super::{
         observe_model_calls, observe_oldest_wait, observe_queue_size, otlp_endpoint,
-        record_model_call, ModelCall, ModelCallMetrics, QueueSnapshot,
+        record_job_outcome, record_model_call, JobMetrics, JobOutcome, ModelCall, ModelCallMetrics,
+        QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
@@ -467,8 +506,16 @@ mod tests {
     type Tokens = BTreeSet<(Labels, u64)>;
 
     fn exported_model_call(exporter: &InMemoryMetricExporter) -> (Durations, Tokens) {
+        exported_durations_and_counts(exporter, "utopia.llm.call.duration", "utopia.llm.tokens")
+    }
+
+    fn exported_durations_and_counts(
+        exporter: &InMemoryMetricExporter,
+        duration_name: &str,
+        count_name: &str,
+    ) -> (Durations, Tokens) {
         let mut durations = Vec::new();
-        let mut tokens = BTreeSet::new();
+        let mut counts = BTreeSet::new();
         for metric in exporter
             .get_finished_metrics()
             .unwrap()
@@ -476,16 +523,18 @@ mod tests {
             .flat_map(|resource| resource.scope_metrics())
             .flat_map(|scope| scope.metrics())
         {
-            match (metric.name(), metric.data()) {
-                ("utopia.llm.call.duration", AggregatedMetrics::F64(MetricData::Histogram(h))) => {
+            match metric.data() {
+                AggregatedMetrics::F64(MetricData::Histogram(h))
+                    if metric.name() == duration_name =>
+                {
                     durations.extend(
                         h.data_points().map(|point| {
                             (labels_of(point.attributes()), point.count(), point.sum())
                         }),
                     );
                 }
-                ("utopia.llm.tokens", AggregatedMetrics::U64(MetricData::Sum(sum))) => {
-                    tokens.extend(
+                AggregatedMetrics::U64(MetricData::Sum(sum)) if metric.name() == count_name => {
+                    counts.extend(
                         sum.data_points()
                             .map(|point| (labels_of(point.attributes()), point.value())),
                     );
@@ -493,7 +542,47 @@ mod tests {
                 _ => {}
             }
         }
-        (durations, tokens)
+        (durations, counts)
+    }
+
+    #[test]
+    fn a_retried_job_counts_once_and_records_its_time_under_its_base() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = JobMetrics::new(&provider.meter("utopia"));
+        let kb_id = Uuid::new_v4();
+
+        record_job_outcome(
+            &metrics,
+            &JobOutcome {
+                kind: "extract",
+                kb: Some(kb_id),
+                outcome: "retry",
+                duration: StdDuration::from_secs(3),
+            },
+        );
+        provider.force_flush().unwrap();
+
+        let labels = Labels::from([
+            ("kind".to_string(), "extract".to_string()),
+            ("kb".to_string(), kb_id.to_string()),
+            ("outcome".to_string(), "retry".to_string()),
+        ]);
+        let (durations, completed) = exported_durations_and_counts(
+            &exporter,
+            "utopia.jobs.duration",
+            "utopia.jobs.completed",
+        );
+
+        assert_eq!(
+            (durations, completed),
+            (
+                vec![(labels.clone(), 1, 3.0)],
+                BTreeSet::from([(labels, 1)])
+            )
+        );
     }
 
     #[test]
