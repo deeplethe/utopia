@@ -56,6 +56,7 @@ pub async fn review(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot review errata"))?;
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot review errata"))?;
     let props = utopia_store::ontology::relation_type_views(pool, kb_id).await?;
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
@@ -331,7 +332,9 @@ async fn shortlist_glossary<'a>(
     all: &[ErrataProperty<'a>],
     chosen: &[Candidate],
 ) -> Vec<ErrataProperty<'a>> {
-    let Some(client) = crate::llm_util::embed_client(settings) else {
+    let Some(client) =
+        crate::llm_util::embed_client(settings).map(|client| state.observed(client, kb_id))
+    else {
         return all.to_vec();
     };
     let vector = {

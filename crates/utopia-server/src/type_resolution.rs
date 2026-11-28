@@ -511,6 +511,7 @@ async fn resolve_with(
         .await?
         .ok_or_else(|| AppError::invalid("no_chat_model", "Chat model not configured"))?;
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| AppError::invalid("no_chat_model", "Chat model not configured"))?;
 
     let reply = client

@@ -62,6 +62,7 @@ impl ToolCtx<'_> {
             .ok()
             .flatten()?;
         let client = crate::llm_util::embed_client(&settings)?;
+        let client = self.state.observed(client, self.kb_id);
         match client.embed(&[text.to_string()]).await {
             Ok(mut v) if !v.is_empty() => Some(v.remove(0)),
             Ok(_) => None,

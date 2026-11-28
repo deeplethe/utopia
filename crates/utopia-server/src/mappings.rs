@@ -214,6 +214,7 @@ async fn explore(state: &AppState, kb_id: Uuid, run: Uuid) -> anyhow::Result<()>
         .await?
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured"))?;
     let client = llm_util::chat_client(&settings)
+        .map(|client| state.observed(client, kb_id))
         .ok_or_else(|| anyhow::anyhow!("Chat model not configured"))?;
 
     let sources = utopia_store::datasources::mounted(&state.pool, kb_id).await?;

@@ -231,7 +231,7 @@ async fn run(state: &AppState, input: &ProcessingInput) -> anyhow::Result<()> {
     // statements 单块保留完整 JSON 契约，可能超过 embedding 模型的输入上限；
     // 确定性抽取不应因此被阻塞（#1375）。
     if !pushed_statements {
-        if let Some((settings, client)) = embedder(settings.as_ref()) {
+        if let Some((settings, client)) = embedder(state, doc.kb_id, settings.as_ref()) {
             if !documents::set_status_if_current(&state.pool, input, "embedding").await? {
                 return Ok(());
             }
@@ -295,7 +295,7 @@ pub async fn memory_ingest(
     // 一句一句嵌，嵌不了的那句留着没有向量，别的照常往下走。日志是一篇越写越长的文档，
     // 从前所有没向量的块一起嵌、一处出错整个任务失败：一句嵌不了的记忆从此挡在每一句
     // 新记忆前面，索引不重建、抽取不排队，而 `remember` 照样回「记下了」（#1187）
-    if let Some((settings, client)) = embedder(settings.as_ref()) {
+    if let Some((settings, client)) = embedder(state, doc.kb_id, settings.as_ref()) {
         embed_each(state, settings, &client, document_id).await?;
     }
 
@@ -361,9 +361,13 @@ async fn embed_each(
 }
 
 /// 工作区配了嵌入模型才有客户端；设置与客户端一起交出去，闸门许可证要按设置取。
-fn embedder(settings: Option<&LlmSettings>) -> Option<(&LlmSettings, LlmClient)> {
+fn embedder<'a>(
+    state: &AppState,
+    kb_id: Uuid,
+    settings: Option<&'a LlmSettings>,
+) -> Option<(&'a LlmSettings, LlmClient)> {
     let s = settings?;
-    llm_util::embed_client(s).map(|c| (s, c))
+    llm_util::embed_client(s).map(|client| (s, state.observed(client, kb_id)))
 }
 
 /// 把这篇文档还没有向量的分块全部嵌完，返回嵌了多少条。文档摄入与记忆摄入共用——

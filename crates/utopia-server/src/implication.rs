@@ -242,6 +242,7 @@ pub async fn read_phrases(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
             .await?
             .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot read phrases"))?;
         let client = llm_util::chat_client(&settings)
+            .map(|client| state.observed(client, kb_id))
             .ok_or_else(|| anyhow::anyhow!("Chat model not configured; cannot read phrases"))?;
         let (mut answered, mut failed) = (0usize, 0usize);
         for batch in pending.chunks(BATCH * 2) {

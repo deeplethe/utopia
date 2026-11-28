@@ -243,7 +243,11 @@ async fn vector_channel(
         Some(v) => v,
         None => {
             let settings = utopia_store::settings::get(&state.pool, workspace_id).await?;
-            let Some(client) = settings.as_ref().and_then(llm_util::embed_client) else {
+            let Some(client) = settings
+                .as_ref()
+                .and_then(llm_util::embed_client)
+                .map(|client| state.observed(client, kb_id))
+            else {
                 return Ok(None);
             };
             let mut embeddings = match client.embed(&[query.to_string()]).await {

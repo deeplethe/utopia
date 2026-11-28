@@ -40,7 +40,7 @@ pub async fn refresh(state: &AppState, kb_id: Uuid, workspace_id: Uuid) -> anyho
         return Ok(0);
     };
     let (Some(client), Some(model)) = (
-        llm_util::embed_client(&settings),
+        llm_util::embed_client(&settings).map(|client| state.observed(client, kb_id)),
         settings.embed_model.as_deref().filter(|m| !m.is_empty()),
     ) else {
         return Ok(0);
@@ -140,7 +140,7 @@ async fn vector_channel(
         return Ok(None);
     };
     let (Some(client), Some(model)) = (
-        llm_util::embed_client(&settings),
+        llm_util::embed_client(&settings).map(|client| state.observed(client, kb_id)),
         settings.embed_model.as_deref().filter(|m| !m.is_empty()),
     ) else {
         return Ok(None);

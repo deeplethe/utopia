@@ -106,7 +106,11 @@ pub async fn govern(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
         return Ok(());
     }
     let settings = utopia_store::settings::get(&state.pool, kb.workspace_id).await?;
-    let Some(client) = settings.as_ref().and_then(llm_util::chat_client) else {
+    let Some(client) = settings
+        .as_ref()
+        .and_then(llm_util::chat_client)
+        .map(|client| state.observed(client, kb_id))
+    else {
         tracing::info!(%kb_id, "治理：没有配聊天模型，队列原地等");
         return Ok(());
     };

@@ -473,7 +473,10 @@ pub async fn resolve_document(state: &AppState, document_id: Uuid) -> anyhow::Re
     }
     let kb = utopia_store::kbs::get(pool, doc.kb_id).await?;
     let settings = utopia_store::settings::get(pool, kb.workspace_id).await?;
-    let client = settings.as_ref().and_then(llm_util::chat_client);
+    let client = settings
+        .as_ref()
+        .and_then(llm_util::chat_client)
+        .map(|client| state.observed(client, doc.kb_id));
     // 推送来的陈述（0054）：`when` / `ended` 写的完整日期或带区时刻由代码直接读（#1089），
     // 没有对话模型也照常解；别的文档照旧——没有对话模型，这一步就没有替它读字的人
     let pushed = crate::pipeline::source_kind(state, doc.source_id)
