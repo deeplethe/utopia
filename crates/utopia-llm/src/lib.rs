@@ -471,6 +471,25 @@ pub struct CallRecord {
 
 pub type CallObserver = std::sync::Arc<dyn Fn(&CallRecord) + Send + Sync>;
 
+fn report(
+    observer: &Option<CallObserver>,
+    model: &str,
+    task: &str,
+    started: std::time::Instant,
+    outcome: &'static str,
+    usage: Option<Usage>,
+) {
+    if let Some(observer) = observer {
+        observer(&CallRecord {
+            model: model.to_string(),
+            task: task.to_string(),
+            duration: started.elapsed(),
+            outcome,
+            usage,
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     observer: Option<CallObserver>,
@@ -699,17 +718,16 @@ impl LlmClient {
     ) -> anyhow::Result<T> {
         let started = std::time::Instant::now();
         let result = call.await;
-        if let Some(observer) = &self.observer {
-            observer(&CallRecord {
-                model: self.model.clone(),
-                task,
-                duration: started.elapsed(),
-                outcome: result
-                    .as_ref()
-                    .map_or_else(|err| error_class(err), |_| "ok"),
-                usage: result.as_ref().ok().and_then(usage_of),
-            });
-        }
+        report(
+            &self.observer,
+            &self.model,
+            &task,
+            started,
+            result
+                .as_ref()
+                .map_or_else(|err| error_class(err), |_| "ok"),
+            result.as_ref().ok().and_then(usage_of),
+        );
         result
     }
 
@@ -1178,10 +1196,29 @@ impl LlmClient {
         tools: Option<&serde_json::Value>,
         tool_choice: Option<&serde_json::Value>,
     ) -> anyhow::Result<impl Stream<Item = anyhow::Result<ToolStreamItem>> + Send + use<>> {
-        let resp = self.post_tools(messages, tools, tool_choice, true).await?;
+        let started = std::time::Instant::now();
+        let resp = match self.post_tools(messages, tools, tool_choice, true).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                report(
+                    &self.observer,
+                    &self.model,
+                    "tools",
+                    started,
+                    error_class(&err),
+                    None,
+                );
+                return Err(err);
+            }
+        };
 
+        let observer = self.observer.clone();
+        let model = self.model.clone();
         let mut bytes = resp.bytes_stream();
+        let final_usage = std::sync::Arc::new(std::sync::Mutex::new(None::<Usage>));
+        let body_usage = final_usage.clone();
         let stream = async_stream::try_stream! {
+            let mut usage: Option<Usage> = None;
             let mut buf = SseBuffer::default();
             let mut content = String::new();
             let mut reasoning_content: Option<String> = None;
@@ -1204,6 +1241,7 @@ impl LlmClient {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                             continue;
                         };
+                        usage = usage_in(&v).or(usage);
                         if let Some(reason) = v["choices"][0]["finish_reason"].as_str() {
                             finish_reason = Some(reason.to_string());
                             done = true;
@@ -1254,9 +1292,17 @@ impl LlmClient {
             }
             calls.retain(|c| !c.name.is_empty());
             let content = if content.is_empty() { None } else { Some(content) };
+            *body_usage.lock().unwrap() = usage;
             yield ToolStreamItem::Turn(AssistantTurn { content, reasoning_content, tool_calls: calls, finish_reason });
         };
-        Ok(stream)
+        Ok(stream.inspect(move |item| {
+            let (outcome, usage) = match item {
+                Ok(ToolStreamItem::Delta(_)) => return,
+                Ok(ToolStreamItem::Turn(_)) => ("ok", final_usage.lock().unwrap().take()),
+                Err(error) => (error_class(error), None),
+            };
+            report(&observer, &model, "tools", started, outcome, usage);
+        }))
     }
 
     /// 流式对话：产出增量文本片段。
@@ -4087,6 +4133,129 @@ data: [DONE]
                     prompt_tokens: 11,
                     completion_tokens: 7
                 }),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drained_tool_stream_reports_ok_and_its_token_counts_once_it_ends() {
+        let sse = content_frame("hello")
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n";
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+
+        let stream = client
+            .chat_tools_stream_with(&[], None, None)
+            .await
+            .unwrap();
+        assert_eq!(records.lock().unwrap().len(), 0);
+        futures_util::pin_mut!(stream);
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+        }
+
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: "tools".to_string(),
+                duration: Duration::ZERO,
+                outcome: "ok",
+                usage: Some(Usage {
+                    prompt_tokens: 11,
+                    completion_tokens: 7
+                }),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tool_stream_cut_short_reports_its_error_class_and_no_tokens() {
+        let sse = content_frame("partial");
+        let (addr, _server) = an_http_response("200 OK", "text/event-stream", &sse).await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+
+        let stream = client
+            .chat_tools_stream_with(&[], None, None)
+            .await
+            .unwrap();
+        futures_util::pin_mut!(stream);
+        let mut failure = None;
+        while let Some(item) = stream.next().await {
+            if let Err(error) = item {
+                failure = Some(error);
+            }
+        }
+
+        let failure = failure.expect("the cut stream yields an error");
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: "tools".to_string(),
+                duration: Duration::ZERO,
+                outcome: error_class(&failure),
+                usage: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_tool_stream_reports_rate_limited_before_any_stream() {
+        let (addr, _server) =
+            an_http_response("429 Too Many Requests", "text/plain", "slow down").await;
+        let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::<CallRecord>::new()));
+        let sink = records.clone();
+        let client = client_at(addr).with_observer(std::sync::Arc::new(move |record| {
+            sink.lock().unwrap().push(record.clone())
+        }));
+
+        let outcome = client.chat_tools_stream_with(&[], None, None).await;
+
+        assert!(outcome.is_err());
+        let reported: Vec<CallRecord> = records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| CallRecord {
+                duration: Duration::ZERO,
+                ..record.clone()
+            })
+            .collect();
+        assert_eq!(
+            reported,
+            [CallRecord {
+                model: client.model.clone(),
+                task: "tools".to_string(),
+                duration: Duration::ZERO,
+                outcome: "rate_limited",
+                usage: None,
             }]
         );
     }
