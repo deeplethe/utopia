@@ -396,7 +396,9 @@ async fn materialize_in_tx(
     let implied = imply_in_tx(tx, kb_id, &mut written, &mut unreadable).await?;
     record_unreadable(tx, kb_id, &unreadable).await?;
     // 证据和角色词整库一次补：来源陈述的引文和角色词抄到活着的类型化行和隐含行上，排在 3a 之后
-    // 本轮写下的行也覆盖；行已有的靠主键跳过（0070 决定 4）
+    // 本轮写下的行也覆盖；行已有的靠主键跳过（0070 决定 4）。
+    // Rows the target already holds are filtered out before the insert: on a base with nothing new
+    // to copy that anti-join is cheaper than letting `ON CONFLICT` probe every row (#1544).
     sqlx::query(
         "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id, doc_version,
                                     proposed_predicate, quote_start, quote_end)
@@ -404,10 +406,12 @@ async fn materialize_in_tx(
                 e.quote_start, e.quote_end
            FROM facts t
            JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
-                  UNION SELECT fact_id, statement_id FROM implied_fact_sources) src
+                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
              ON src.fact_id = t.id
            JOIN fact_evidence e ON e.fact_id = src.statement_id
           WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM fact_evidence h
+                             WHERE h.fact_id = t.id AND h.chunk_id = e.chunk_id)
          ON CONFLICT DO NOTHING",
     )
     .persistent(false)
@@ -419,10 +423,12 @@ async fn materialize_in_tx(
          SELECT t.id, q.role, q.value, q.entity_id, q.chunk_id
            FROM facts t
            JOIN (SELECT fact_id, statement_id FROM typed_fact_sources
-                  UNION SELECT fact_id, statement_id FROM implied_fact_sources) src
+                  UNION ALL SELECT fact_id, statement_id FROM implied_fact_sources) src
              ON src.fact_id = t.id
            JOIN statement_qualifiers q ON q.fact_id = src.statement_id
           WHERE t.kb_id = $1 AND t.layer = 'typed' AND t.invalidated_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM statement_qualifiers h
+                             WHERE h.fact_id = t.id AND h.role = q.role AND h.chunk_id = q.chunk_id)
          ON CONFLICT DO NOTHING",
     )
     .persistent(false)
