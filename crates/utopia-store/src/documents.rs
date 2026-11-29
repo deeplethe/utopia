@@ -1095,11 +1095,9 @@ pub async fn finish_processing_if_current(
     .execute(&mut *tx)
     .await?;
     if graph_status == Some("queued") {
-        crate::jobs::enqueue_with_max_attempts_tx(
+        crate::jobs::enqueue_extraction_tx(
             &mut tx,
-            "extract_document",
             serde_json::json!({ "document_id": input.document.id }),
-            3,
         )
         .await?;
     }
@@ -1754,15 +1752,8 @@ pub async fn queue_extraction_one(pool: &PgPool, document_id: Uuid) -> AppResult
     .bind(document_id)
     .execute(&mut *tx)
     .await?;
-    let (job_id,): (i64,) = sqlx::query_as(
-        "INSERT INTO jobs (kind, payload)
-         VALUES ('extract_document', jsonb_build_object('document_id', $1::text))
-         RETURNING id",
-    )
-    .bind(document_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payload = serde_json::json!({ "document_id": document_id });
+    let job_id = crate::jobs::enqueue_extraction_tx(&mut tx, payload).await?;
     tx.commit().await?;
     Ok(job_id)
 }
@@ -2078,16 +2069,11 @@ pub async fn queue_extraction(
     .bind(&ids)
     .execute(&mut *tx)
     .await?;
-    // payload 形状与 jobs::enqueue(json!({"document_id": id})) 一致：uuid 序列化为字符串
-    sqlx::query(
-        "INSERT INTO jobs (kind, payload)
-         SELECT 'extract_document', jsonb_build_object('document_id', id::text)
-         FROM unnest($1::uuid[]) AS t(id)",
-    )
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await?;
-    crate::jobs::notify_worker_tx(&mut tx).await?;
+    let payloads: Vec<_> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "document_id": id }))
+        .collect();
+    crate::jobs::enqueue_extractions_tx(&mut tx, &payloads).await?;
     tx.commit().await?;
     Ok(ids)
 }
