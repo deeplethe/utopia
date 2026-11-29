@@ -107,6 +107,8 @@ Or build from source:
 docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app up -d --build
 ```
 
+For Kubernetes, a community-maintained Helm chart lives in [`deploy/chart`](deploy/chart/README.md).
+
 ### Local development
 
 ```bash
