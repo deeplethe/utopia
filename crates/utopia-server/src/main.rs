@@ -58,6 +58,7 @@ use std::sync::Arc;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use utopia_core::config::AppConfig;
 use utopia_search::SearchIndex;
 use uuid::Uuid;
@@ -107,9 +108,12 @@ async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
     let (telemetry, otel_layer) = telemetry::init()?.unzip();
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,utopia=debug".into()))
-        .with(tracing_subscriber::fmt::layer())
-        .with(otel_layer)
+        .with(tracing_subscriber::fmt::layer().with_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,utopia=debug".into()),
+        ))
+        .with(otel_layer.map(|layer| {
+            layer.with_filter(telemetry::otel_filter(|name| std::env::var(name).ok()))
+        }))
         .init();
 
     let cfg = AppConfig::load()?;
