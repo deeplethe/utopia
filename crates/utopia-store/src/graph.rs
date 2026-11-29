@@ -2214,12 +2214,12 @@ pub async fn document_extractions(
                 f.object_id, COALESCE(o.canonical_name, f.object_value #>> '{value}') AS object,
                 f.valid_from, f.valid_to, f.confidence
          FROM fact_evidence fe
-         JOIN chunks c ON c.id = fe.chunk_id AND c.document_id = $1
-              AND c.superseded_at IS NULL
+         JOIN chunks c ON c.id = fe.chunk_id AND c.superseded_at IS NULL
          JOIN facts f ON f.id = fe.fact_id AND f.invalidated_at IS NULL
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN relation_types r ON r.id = f.predicate_id
          LEFT JOIN entities o ON o.id = f.object_id
+         WHERE fe.document_id = $1
          ORDER BY c.seq, f.recorded_at",
     )
     .bind(document_id)

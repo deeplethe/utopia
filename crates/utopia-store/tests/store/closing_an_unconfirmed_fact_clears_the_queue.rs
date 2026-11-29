@@ -105,8 +105,8 @@ async fn seed(pool: &PgPool) -> anyhow::Result<Fx> {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO fact_evidence (fact_id, chunk_id, quote)
-         VALUES ($1, $2, 'Akkaraju leads Weta')",
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id)
+         SELECT $1, id, 'Akkaraju leads Weta', document_id FROM chunks WHERE id = $2",
     )
     .bind(fact)
     .bind(chunk)
