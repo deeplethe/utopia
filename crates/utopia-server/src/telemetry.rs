@@ -65,6 +65,11 @@ pub fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     env("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|endpoint| !endpoint.trim().is_empty())
 }
 
+pub fn exports_traces(env: impl Fn(&str) -> Option<String>) -> bool {
+    !env("OTEL_TRACES_EXPORTER")
+        .is_some_and(|exporter| exporter.trim().eq_ignore_ascii_case("none"))
+}
+
 pub fn otel_filter(env: impl Fn(&str) -> Option<String>) -> tracing_subscriber::EnvFilter {
     env("UTOPIA_OTEL_FILTER")
         .filter(|directives| !directives.trim().is_empty())
@@ -75,7 +80,7 @@ const DEFAULT_SERVICE_NAME: &str = "utopia-server";
 
 pub struct Telemetry {
     meter_provider: SdkMeterProvider,
-    tracer_provider: SdkTracerProvider,
+    tracer_provider: Option<SdkTracerProvider>,
 }
 
 impl Telemetry {
@@ -89,15 +94,22 @@ impl Drop for Telemetry {
         if let Err(e) = self.meter_provider.shutdown() {
             tracing::warn!(error = %e, "metrics provider shutdown failed");
         }
-        if let Err(e) = self.tracer_provider.shutdown() {
+        if let Some(Err(e)) = self
+            .tracer_provider
+            .as_ref()
+            .map(|provider| provider.shutdown())
+        {
             tracing::warn!(error = %e, "tracer provider shutdown failed");
         }
     }
 }
 
-/// Exports over OTLP/gRPC when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the other
-/// `OTEL_*` variables (interval, headers, resource attributes) are read by the SDK.
-pub fn init<S>() -> anyhow::Result<Option<(Telemetry, OpenTelemetryLayer<S, SdkTracer>)>>
+pub type TraceLayer<S> = Option<OpenTelemetryLayer<S, SdkTracer>>;
+
+/// Exports when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the protocol comes from
+/// `OTEL_EXPORTER_OTLP_PROTOCOL` (http/protobuf by default, grpc on request) and
+/// `OTEL_TRACES_EXPORTER=none` keeps metrics only. Other `OTEL_*` variables are read by the SDK.
+pub fn init<S>() -> anyhow::Result<Option<(Telemetry, TraceLayer<S>)>>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
@@ -112,16 +124,21 @@ where
 
     let meter_provider = SdkMeterProvider::builder()
         .with_resource(resource.clone())
-        .with_reader(
-            PeriodicReader::builder(MetricExporter::builder().with_tonic().build()?).build(),
+        .with_reader(PeriodicReader::builder(MetricExporter::builder().build()?).build())
+        .build();
+    let tracer_provider = if exports_traces(|name| std::env::var(name).ok()) {
+        Some(
+            SdkTracerProvider::builder()
+                .with_resource(resource)
+                .with_batch_exporter(SpanExporter::builder().build()?)
+                .build(),
         )
-        .build();
-    let tracer_provider = SdkTracerProvider::builder()
-        .with_resource(resource)
-        .with_batch_exporter(SpanExporter::builder().with_tonic().build()?)
-        .build();
-    let layer =
-        tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer(DEFAULT_SERVICE_NAME));
+    } else {
+        None
+    };
+    let layer = tracer_provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer().with_tracer(provider.tracer(DEFAULT_SERVICE_NAME))
+    });
     Ok(Some((
         Telemetry {
             meter_provider,
@@ -145,7 +162,8 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        observe_oldest_wait, observe_queue_size, otel_filter, otlp_endpoint, QueueSnapshot,
+        exports_traces, observe_oldest_wait, observe_queue_size, otel_filter, otlp_endpoint,
+        QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
@@ -183,6 +201,12 @@ mod tests {
             .map(|span| span.name.into_owned())
             .collect();
         assert_eq!(exported, vec!["kept".to_string()]);
+    }
+
+    #[test]
+    fn traces_exporter_none_turns_trace_export_off() {
+        let lookup = |name: &str| (name == "OTEL_TRACES_EXPORTER").then(|| "none".to_string());
+        assert!(!exports_traces(lookup));
     }
 
     #[test]

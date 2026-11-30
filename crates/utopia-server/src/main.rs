@@ -111,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer().with_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,utopia=debug".into()),
         ))
-        .with(otel_layer.map(|layer| {
+        .with(otel_layer.flatten().map(|layer| {
             layer.with_filter(telemetry::otel_filter(|name| std::env::var(name).ok()))
         }))
         .init();
