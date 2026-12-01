@@ -2035,6 +2035,63 @@ pub async fn instance_facts(
     Ok(rows)
 }
 
+/// 一条关系的实例：以它为谓词的事实页（本体编辑器关系面板实例溯源）。
+///
+/// 关系（宾语是实体）与属性（宾语是字面值）同表，两者通吃——前者是主语→宾语对，
+/// 后者是主语→值。口径与 [`instance_facts`] 同一套（活断言、世界轴区间、
+/// 排除已被类型化行代表的开放陈述与名字事实），另加一档 `layer` 判断：
+/// 开放陈述（谓词是文档原话）只算"开放谓词"关系；类型化事实（谓词是本体关系）
+/// 才真挂在本体关系下。
+pub async fn facts_by_predicate(
+    pool: &PgPool,
+    kb_id: Uuid,
+    relation_id: Uuid,
+    limit: i64,
+    offset: i64,
+) -> AppResult<(Vec<InstanceFact>, i64)> {
+    let rows: Vec<InstanceFact> = sqlx::query_as(&format!(
+        "SELECT s.id AS entity_id, s.canonical_name AS subject_name, f.id, 'out' AS direction,
+                r.key AS predicate_key, r.label AS predicate_label,
+                o.id AS other_id, o.canonical_name AS other_name, ot.label AS other_type,
+                f.object_value, {holds_from} AS holds_from, {holds_to} AS holds_to,
+                f.confidence,
+                (SELECT count(*) FROM fact_evidence fe WHERE fe.fact_id = f.id) AS evidence_count,
+                (f.supersedes IS NOT NULL) AS corrected
+           FROM facts f
+           JOIN relation_types r ON r.id = $2
+           JOIN entities s ON s.id = f.subject_id
+           LEFT JOIN entities o ON o.id = f.object_id
+           LEFT JOIN entity_types ot ON ot.id = o.type_id
+          WHERE f.kb_id = $1 AND f.predicate_id = $2
+            AND {held}
+            AND {hold}
+            AND {not_name}
+          ORDER BY f.valid_from NULLS LAST, f.recorded_at, f.id
+          LIMIT $4 OFFSET $5",
+        held = crate::record_axis::facts_held_at("f", None),
+        hold = crate::world_axis::facts_hold_at("f", 3),
+        not_name = crate::names::not_a_name("f"),
+        holds_from = crate::world_axis::facts_holds_from("f"),
+        holds_to = crate::world_axis::facts_holds_to("f"),
+    ))
+    .bind(kb_id)
+    .bind(relation_id)
+    .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    let (total,): (i64,) = sqlx::query_as(&format!(
+        "SELECT count(*) FROM facts f WHERE f.kb_id = $1 AND f.predicate_id = $2 AND {held}",
+        held = crate::record_axis::facts_held_at("f", None),
+    ))
+    .bind(kb_id)
+    .bind(relation_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, total))
+}
+
 /// 人工修正实体的类型或名字。返回 (改前快照, 改后状态)——调用方据此记审计台账。
 ///
 /// 类型判错、名字抽歪，此前只能整库重抽这把大锤。抽取给的是初判，不是定论。

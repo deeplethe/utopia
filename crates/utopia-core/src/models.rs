@@ -602,6 +602,10 @@ pub struct EntityInstance {
 pub struct InstanceFact {
     /// 所属实例。组装响应时分组用，不随行发出去
     pub entity_id: Uuid,
+    /// 主语实例的名字。关系/属性面板（facts_by_predicate）才填；
+    /// 类面板（instance_facts）主语就是页面上的实例，为 NULL
+    #[sqlx(default)]
+    pub subject_name: Option<String>,
     pub id: Uuid,
     /// out = 该实例为主语；in = 为宾语
     pub direction: String,

@@ -1257,6 +1257,8 @@ export interface OntologyRegressionCase {
 /** 本体页实例溯源：一个实例的几条事实（紧凑行）。证据随行内嵌，见 [`Evidence`] */
 export interface InstanceFact {
   id: string;
+  /** 主语实例的名字。关系/属性面板才填；类面板主语就是页面上的实例，为 null */
+  subject_name?: string | null;
   /** out = 该实例为主语；in = 为宾语 */
   direction: "out" | "in";
   predicate_key: string | null;
@@ -2380,6 +2382,15 @@ export const api = {
       total: number;
     }>(
       `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/evidence?page=${page}&per=${per}`,
+    ),
+  /** 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
+   *  属性与关系同表：关系返回主语→宾语对，属性返回主语→值 */
+  relationFactsEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
+    request<{
+      facts: (InstanceFact & { evidence: Evidence | null })[];
+      total: number;
+    }>(
+      `/api/v1/kbs/${kbId}/ontology/relation-types/${typeId}/facts?page=${page}&per=${per}`,
     ),
   createRelationType: (kbId: string, body: Record<string, unknown>) =>
     request<{ id: string }>(`/api/v1/kbs/${kbId}/ontology/relation-types`, {

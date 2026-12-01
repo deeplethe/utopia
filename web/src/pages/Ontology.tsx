@@ -177,6 +177,8 @@ export function Ontology() {
   const [panelTab, setPanelTab] = useState<
     "definition" | "relations" | "attributes" | "instances"
   >("definition");
+  /** 关系/属性面板的段：定义（原样）与实例（以它为谓词的事实页） */
+  const [relTab, setRelTab] = useState<"definition" | "instances">("definition");
   /** 正在退场的那次选择：面板演完 `u-dock-out` 再卸载，而不是一下子消失 */
   const [exitingSel, setExitingSel] = useState<Sel>(null);
   // **当前选中从 ref 里取，不从闭包里取。** 模式图注册 sigma 事件的 effect
@@ -737,12 +739,40 @@ export function Ontology() {
                   builtin={selectedProp.builtin}
                 />
               }
+              tabs={
+                <Segmented
+                  fill
+                  size="sm"
+                  value={relTab}
+                  onChange={setRelTab}
+                  options={[
+                    {
+                      value: "definition",
+                      label: S.ontology.schemaTabDefinition,
+                    },
+                    {
+                      value: "instances",
+                      label: S.ontology.schemaTabInstances,
+                    },
+                  ]}
+                />
+              }
             >
-              <PropertyDefinition
-                rel={selectedProp}
-                allTypes={entity_types}
-                allRelations={relations}
-              />
+              {/* 两段用 hidden 藏：实例页翻到的第几页，切回定义页时还在 */}
+              <div className={relTab === "definition" ? "" : "hidden"}>
+                <PropertyDefinition
+                  rel={selectedProp}
+                  allTypes={entity_types}
+                  allRelations={relations}
+                />
+              </div>
+              <div className={relTab === "instances" ? "" : "hidden"}>
+                <RelationInstancesCard
+                  kbId={kb.id}
+                  relId={selectedProp.id}
+                  kind={selectedProp.kind}
+                />
+              </div>
             </DockedPanel>
           )}
         </div>
@@ -1011,6 +1041,75 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
                       )}
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <Pager total={total} pageSize={PER} page={page} onPage={setPage} />
+    </div>
+  );
+}
+
+/* ---------- 关系实例列表：以它为谓词的事实（服务端分页，行内展开证据） ---------- */
+
+function RelationInstancesCard({
+  kbId,
+  relId,
+  kind,
+}: {
+  kbId: string;
+  relId: string;
+  kind: "relation" | "attribute";
+}) {
+  const PER = 12;
+  const [page, setPage] = useState(0);
+  const [openId, setOpenId] = useState<string | null>(null);
+  const q = useQuery({
+    queryKey: ["relation-facts", kbId, relId, page],
+    queryFn: () => api.relationFactsEvidence(kbId, relId, page, PER),
+  });
+  const total = q.data?.total ?? 0;
+  const rows = q.data?.facts ?? [];
+  // 没有实例就说一句，不顶同名的标题
+  if (!q.isPending && total === 0)
+    return <p className="text-small text-ink-2">{S.ontology.schemaNoInstances}</p>;
+
+  return (
+    <div>
+      <div>
+        {rows.map((f) => {
+          const open = openId === f.id;
+          return (
+            <div key={f.id}>
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => setOpenId(open ? null : f.id)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") setOpenId(open ? null : f.id);
+                }}
+                className={cn(rowClass(), "-mx-2")}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="text-ink">{f.subject_name ?? "…"}</span>{" "}
+                  <span className="text-ink-2">{f.predicate_label ?? f.predicate_key ?? "…"}</span>{" "}
+                  <span className="text-ink">
+                    {f.object_value ? fmtObjectValue(f.object_value) : f.other_name ?? f.other_id}
+                  </span>
+                </span>
+                <span className={cn("shrink-0 text-ink-2")}>
+                  {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              </div>
+              {open && (
+                <div className="ml-4 border-l border-line py-1 pl-2 pr-1">
+                  {f.evidence ? (
+                    <EvidenceCard kbId={kbId} fact={f} evidence={f.evidence} />
+                  ) : (
+                    <p className="text-fine text-ink-2">{S.graph.noEvidence}</p>
+                  )}
                 </div>
               )}
             </div>

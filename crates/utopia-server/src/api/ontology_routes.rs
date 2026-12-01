@@ -208,6 +208,7 @@ pub async fn list_entity_instances_evidence(
                         "direction": f.direction,
                         "predicate_key": f.predicate_key,
                         "predicate_label": f.predicate_label,
+                        "subject_name": f.subject_name,
                         "other_id": f.other_id,
                         "other_name": f.other_name,
                         "other_type": f.other_type,
@@ -237,6 +238,56 @@ pub async fn list_entity_instances_evidence(
         });
     }
     Ok(Json(body))
+}
+
+/// 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
+#[derive(Deserialize)]
+pub struct RelationFactsQuery {
+    #[serde(default)]
+    pub page: i64,
+    #[serde(default = "default_per")]
+    pub per: i64,
+}
+
+pub async fn list_relation_facts_evidence(
+    State(state): State<AppState>,
+    reader: SessionOrToken,
+    Path((kb_id, type_id)): Path<(Uuid, Uuid)>,
+    Query(q): Query<RelationFactsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_reader_kb(&state, &reader, kb_id).await?;
+    let per = q.per.clamp(1, 100);
+    let page = q.page.max(0);
+    let (rows, total) =
+        utopia_store::graph::facts_by_predicate(&state.pool, kb_id, type_id, per, page * per)
+            .await?;
+    let fact_ids: Vec<Uuid> = rows.iter().map(|f| f.id).collect();
+    let evidence = utopia_store::graph::evidence_for_facts(&state.pool, kb_id, &fact_ids).await?;
+    let evidence_by_fact: std::collections::HashMap<Uuid, &utopia_core::models::EvidenceView> =
+        evidence.iter().map(|(id, ev)| (*id, ev)).collect();
+    let facts: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id,
+                "direction": f.direction,
+                "predicate_key": f.predicate_key,
+                "predicate_label": f.predicate_label,
+                "subject_name": f.subject_name,
+                "other_id": f.other_id,
+                "other_name": f.other_name,
+                "other_type": f.other_type,
+                "object_value": f.object_value,
+                "holds_from": f.holds_from,
+                "holds_to": f.holds_to,
+                "confidence": f.confidence,
+                "evidence_count": f.evidence_count,
+                "corrected": f.corrected,
+                "evidence": evidence_by_fact.get(&f.id).copied(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "facts": facts, "total": total })))
 }
 
 #[derive(Deserialize)]
