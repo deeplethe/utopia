@@ -507,6 +507,104 @@ async fn reextracting_an_unchanged_document_reuses_the_entities_it_named() -> an
     run
 }
 
+/// 两次抽取都在第一块列出同一个被描述的东西、说同一句话（#1534）
+fn replies_that_describe_the_harbour_office_twice() -> Vec<String> {
+    let first = json!({
+        "e": [["Acme", "organization", 1], ["the harbour office", "office", 0]],
+        "s": [["Acme is based in London.", "Acme", "based in", "the harbour office", null, null, null, null]],
+        "n": []
+    })
+    .to_string();
+    let second = json!({"e": [], "s": [], "n": []}).to_string();
+    vec![first.clone(), second.clone(), first, second]
+}
+
+/// 重抽一篇没改过的文档，被描述的东西按描述原文认回上一次建的那个：不多一个实体，
+/// 挂在它上面的陈述也不多一条；它照旧不进提示词清单
+#[tokio::test]
+async fn reextracting_an_unchanged_document_reuses_what_it_described() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?
+    else {
+        return Ok(());
+    };
+    let run = async {
+        let count_offices = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM entities
+                  WHERE kb_id=$1 AND description='the harbour office' AND merged_into IS NULL",
+            )
+            .bind(f.kb)
+            .fetch_one(&f.pool)
+            .await
+        };
+        let count_facts = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM facts WHERE kb_id=$1 AND invalidated_at IS NULL",
+            )
+            .bind(f.kb)
+            .fetch_one(&f.pool)
+            .await
+        };
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let (offices, facts) = (count_offices().await?, count_facts().await?);
+        anyhow::ensure!(
+            offices == 1,
+            "the first run describes one office: {offices}"
+        );
+        utopia_store::documents::queue_extraction_one(&f.pool, f.doc).await?;
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let offices_after = count_offices().await?;
+        anyhow::ensure!(
+            offices_after == 1,
+            "re-extract made another harbour office: {offices_after}"
+        );
+        let facts_after = count_facts().await?;
+        anyhow::ensure!(
+            facts_after == facts,
+            "re-extract added statements: {facts} -> {facts_after}"
+        );
+        let requests = f.model.requests.lock().unwrap();
+        let rerun_first = requests[2]["messages"][1]["content"].as_str().unwrap_or("");
+        anyhow::ensure!(
+            !rerun_first.contains("harbour office"),
+            "a described thing stays out of the known list: {rerun_first}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// 同一段描述只在本文档内认回：另一篇文档说同一句描述，建它自己的
+#[tokio::test]
+async fn the_described_seed_is_this_documents_own() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(replies_that_describe_the_harbour_office_twice(), true, None).await?
+    else {
+        return Ok(());
+    };
+    let run = async {
+        crate::extraction::extract_document(&f.state, f.doc, Proposer::default()).await?;
+        let office = utopia_store::resolution::create_described(
+            &f.pool,
+            f.kb,
+            "the harbour office",
+            Some("office"),
+        )
+        .await?;
+        let seed =
+            utopia_store::resolution::described_entities_of_document(&f.pool, f.kb, f.doc).await?;
+        anyhow::ensure!(
+            seed.len() == 1 && seed[0].0 == "the harbour office" && seed[0].1 != office,
+            "only this document's office is seeded: {seed:?}"
+        );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
 /// 起步清单跟着合并走：上一次认下的实体后来被并进别人，重抽认的是存活者
 #[tokio::test]
 async fn the_rerun_seed_follows_a_merge_to_the_survivor() -> anyhow::Result<()> {

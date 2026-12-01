@@ -148,7 +148,10 @@ re-extraction does not start from an empty known list: the named entities that l
 document's chunks (any version) already sit on, followed through merges and without described
 things, are known from the first chunk, and a listed name that matches exactly one of them is taken
 back without resolving again, so re-extracting an unchanged document reuses its entities instead of
-splitting them in the grey zone (#1513); a chunk of origin `described` keeps its confidence ceiling
+splitting them in the grey zone (#1513). The described things it made are taken back the same way by
+their exact description, as one run already does across its chunks, but never listed in the prompt
+nor recalled by name, so a re-extraction adds no second copy of them or of their statements (#1534);
+a chunk of origin `described` keeps its confidence ceiling
 [0040]. Until alignment, a base holds open
 statements and no typed facts, so timelines, conflicts and signature queues stay empty.
 

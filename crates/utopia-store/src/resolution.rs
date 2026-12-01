@@ -1534,8 +1534,9 @@ pub async fn existing_by_name(
 /// 同类的实体和一批审核对。
 ///
 /// 认的是还活着的事实的证据落在这篇文档的分块上（含旧版本被取代的分块）的主语和宾语，
-/// 名字事实也算；并掉的跟着 `merged_into` 走到存活者。被描述的东西不进来：「一家医院」
-/// 在这篇里指的是哪一家，下一次抽要重新看上下文
+/// 名字事实也算；并掉的跟着 `merged_into` 走到存活者。被描述的东西不进这份清单：清单会
+/// 送进提示词、按名字认，「一家医院」不该当名字用；它们按描述原文在本文档内认回，见
+/// [`described_entities_of_document`]
 pub async fn named_entities_of_document(
     pool: &PgPool,
     kb_id: Uuid,
@@ -1574,6 +1575,51 @@ pub async fn named_entities_of_document(
         .into_iter()
         .map(|(id, kind, name, _)| (id, kind, name))
         .collect())
+}
+
+/// 这篇文档上一次抽取建下的**被描述的**东西：`(描述原文, 存活者 id)`，同一段描述取最早
+/// 建的那个（#1534）。
+///
+/// 同一次抽取里，同一段描述在整篇文档内只建一个实体（`extraction_open` 的 `described`）；
+/// 重抽也按这条走，否则一篇没改过的文档每重抽一次，每个被描述的东西就多一份、挂着它的
+/// 陈述也多一份。它们只用来按描述原文认回，不进提示词清单，也不参与名字召回：描述照旧
+/// 不跨文档。
+///
+/// 认的范围和 [`named_entities_of_document`] 一样：活着的事实的证据落在这篇文档的分块上，
+/// 主语或宾语是被描述的东西；并掉的跟着 `merged_into` 走到存活者
+pub async fn described_entities_of_document(
+    pool: &PgPool,
+    kb_id: Uuid,
+    document_id: Uuid,
+) -> AppResult<Vec<(String, Uuid)>> {
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "WITH RECURSIVE touched AS (
+             SELECT DISTINCT t.id AS entity_id
+               FROM fact_evidence fe
+               JOIN facts f ON f.id = fe.fact_id
+               CROSS JOIN LATERAL (VALUES (f.subject_id), (f.object_id)) AS t(id)
+              WHERE fe.document_id = $2 AND f.kb_id = $1
+                AND f.invalidated_at IS NULL AND t.id IS NOT NULL
+         ), up(start, id, depth) AS (
+             SELECT entity_id, entity_id, 0 FROM touched
+             UNION ALL
+             SELECT up.start, e.merged_into, up.depth + 1
+               FROM up JOIN entities e ON e.id = up.id
+              WHERE e.merged_into IS NOT NULL AND up.depth < 16
+         )
+         SELECT DISTINCT ON (o.description) o.description, s.id
+           FROM up
+           JOIN entities o ON o.id = up.start
+           JOIN entities s ON s.id = up.id
+          WHERE o.kb_id = $1 AND o.description IS NOT NULL
+            AND s.kb_id = $1 AND s.merged_into IS NULL
+          ORDER BY o.description, o.id",
+    )
+    .bind(kb_id)
+    .bind(document_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
 }
 
 pub async fn refresh_disambiguators(pool: &PgPool, kb_id: Uuid, name: &str) -> AppResult<()> {
