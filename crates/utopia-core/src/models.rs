@@ -596,6 +596,32 @@ pub struct EntityInstance {
     pub fact_count: i64,
 }
 
+/// 本体编辑器实例溯源：一个实例的几条事实（紧凑行）。证据不在这里——
+/// 由 [`crate::models::EvidenceView`] 按事实 id 批量另取，一次请求带一页。
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct InstanceFact {
+    /// 所属实例。组装响应时分组用，不随行发出去
+    pub entity_id: Uuid,
+    pub id: Uuid,
+    /// out = 该实例为主语；in = 为宾语
+    pub direction: String,
+    pub predicate_key: Option<String>,
+    pub predicate_label: Option<String>,
+    /// 对端实体；属性事实没有对端时为 None
+    pub other_id: Option<Uuid>,
+    pub other_name: Option<String>,
+    pub other_type: Option<String>,
+    /// 字面值宾语（属性事实）：{"value":…,"unit":…} 或 {"summary":…}
+    pub object_value: Option<serde_json::Value>,
+    /// 读出来的区间（0022），与实体面板同一口径
+    pub holds_from: Option<DateTime<Utc>>,
+    pub holds_to: Option<DateTime<Utc>>,
+    pub confidence: f32,
+    pub evidence_count: i64,
+    /// 修正行：区间闭合来自引擎对账/人工裁决而非抽取原文
+    pub corrected: bool,
+}
+
 /// 本体编辑器视图：类型 + 使用量（删除保护与 UX 提示用）。
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct EntityTypeView {

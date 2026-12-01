@@ -345,6 +345,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             get(ontology_routes::list_entity_instances),
         )
         .route(
+            "/kbs/{id}/ontology/entity-types/{type_id}/evidence",
+            get(ontology_routes::list_entity_instances_evidence),
+        )
+        .route(
             "/kbs/{id}/ontology/relation-types",
             post(ontology_routes::create_relation_type),
         )

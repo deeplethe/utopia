@@ -10,7 +10,9 @@ import {
   ArrowLeftRight,
   ArrowRight,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
+  Download,
   Inbox,
   Link2,
   Network,
@@ -42,6 +44,8 @@ import { OntologyTables, treeParent } from "./ontologyTables";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { toast } from "../toast";
+import { EvidenceCard } from "../components/EvidenceCard";
+import { fmtObjectValue } from "../objectValue";
 import { OntologySchemaGraph, type SchemaSelection } from "./OntologySchemaGraph";
 import { RulesPanel } from "./RulesPanel";
 import { OntologyRegressionsPanel } from "./OntologyRegressionsPanel";
@@ -67,6 +71,7 @@ import {
   RailItem,
   Row,
   Segmented,
+  SettingsCard,
   SkeletonRows,
   Spinner,
   Status,
@@ -914,15 +919,16 @@ function PanelHeader({
   );
 }
 
-/* ---------- 实例列表：选中类的实体（服务端分页，点击进图谱） ---------- */
+/* ---------- 实例列表：选中类的实体（服务端分页，行内展开事实与证据，点击进图谱） ---------- */
 
 function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
   const PER = 12;
   const [page, setPage] = useState(0);
+  const [openId, setOpenId] = useState<string | null>(null);
   useEffect(() => setPage(0), [type.id]);
   const q = useQuery({
-    queryKey: ["type-entities", kbId, type.id, page],
-    queryFn: () => api.typeEntities(kbId, type.id, page, PER),
+    queryKey: ["type-entity-evidence", kbId, type.id, page],
+    queryFn: () => api.typeEntityEvidence(kbId, type.id, page, PER),
   });
   const total = q.data?.total ?? 0;
   const rows = q.data?.entities ?? [];
@@ -934,24 +940,82 @@ function InstancesCard({ kbId, type }: { kbId: string; type: EntityTypeView }) {
     // 平铺在面板里：面板已经是一块面，里面不再套卡片
     <div>
       <div>
-        {rows.map((e) => (
-          <Link
-            key={e.id}
-            to="/kb/$kbId/graph"
-            params={{ kbId }}
-            search={{ entity: e.id }}
-            className={cn(rowClass(), "-mx-2")}
-          >
-            <span
-              className={`h-2 w-2 shrink-0 ${type.shape === "square" ? "scale-90" : "rounded-full"}`}
-              style={{ background: type.color }}
-            />
-            <span className="truncate">{e.name}</span>
-            <span className={cn("u-num", ROW_TRAILING)}>
-              {S.ontology.instanceFacts(e.fact_count)}
-            </span>
-          </Link>
-        ))}
+        {rows.map((e) => {
+          const open = openId === e.id;
+          return (
+            <div key={e.id} className="-mx-2">
+              {/* 一行两段：整行点名字跳图谱（旧行为保留），行尾小把手展开事实与证据 */}
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => setOpenId(open ? null : e.id)}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter") setOpenId(open ? null : e.id);
+                }}
+                className={rowClass()}
+              >
+                <Link
+                  to="/kb/$kbId/graph"
+                  params={{ kbId }}
+                  search={{ entity: e.id }}
+                  onClick={(ev) => ev.stopPropagation()}
+                  className={cn("flex min-w-0 flex-1 items-center gap-2", "text-inherit")}
+                  title={S.ontology.schemaInstanceMore}
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 ${type.shape === "square" ? "scale-90" : "rounded-full"}`}
+                    style={{ background: type.color }}
+                  />
+                  <span className="truncate">{e.name}</span>
+                </Link>
+                <span className={cn("u-num", ROW_TRAILING)}>
+                  {S.ontology.instanceFacts(e.fact_count)}
+                </span>
+                <span className={cn("shrink-0 text-ink-2")}>
+                  {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </span>
+              </div>
+              {/* 展开的事实与证据：一个实例几条事实，每条一张证据卡 */}
+              {open && (
+                <div className="ml-4 border-l border-line py-1 pl-2 pr-1">
+                  {e.facts.length === 0 && (
+                    <p className="text-small text-ink-2">{S.ontology.schemaNoFacts}</p>
+                  )}
+                  {e.facts.map((f) => (
+                    <div key={f.id} className="py-1">
+                      <div className="flex items-start gap-2">
+                        <span className="shrink-0 pt-1 text-violet">
+                          {f.direction === "out" ? (
+                            <ArrowRight size={12} />
+                          ) : (
+                            <ArrowLeft size={12} />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="text-small text-ink">
+                            {f.predicate_label ?? f.predicate_key ?? "…"}
+                          </span>{" "}
+                          <span className="text-small text-ink-2">
+                            {f.object_value
+                              ? fmtObjectValue(f.object_value)
+                              : f.other_name ?? f.other_id}
+                          </span>
+                        </span>
+                      </div>
+                      {f.evidence ? (
+                        <div className="mt-1 ml-4">
+                          <EvidenceCard kbId={kbId} fact={f} evidence={f.evidence} />
+                        </div>
+                      ) : (
+                        <p className="ml-4 text-fine text-ink-2">{S.graph.noEvidence}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
       <Pager total={total} pageSize={PER} page={page} onPage={setPage} />
     </div>
@@ -2353,6 +2417,22 @@ function ImportPanel({
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
+  // 导出本体要 Admin 起步（与整库导出同一道门，任务 13）。列表接口不带
+  // my_role，这里单拉一次详情——本体页本来就要知道自己能不能导出
+  const kbDetail = useQuery({
+    queryKey: ["kbOne", kbId],
+    queryFn: () => api.kbDetail(kbId),
+    enabled: !!kbId,
+  });
+  const canExport = ["admin", "owner"].includes(kbDetail.data?.my_role ?? "");
+
+  const exportOntology = () => {
+    window.open(
+      `/api/v1/kbs/${kbId}/export?format=turtle&scope=ontology`,
+      "_blank",
+    );
+  };
+
   const preview = useMutation({
     mutationFn: (f: File) => api.previewOntologyImport(kbId, f),
     onError: (e) => {
@@ -2552,6 +2632,23 @@ function ImportPanel({
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {/* 本体导出（任务 5）：与导入同一份契约的两端。admin/owner 才看得到
+          这张卡，后端同一道门（Role::Admin 起步，任务 13） */}
+      {canExport && (
+        <div className="mt-4">
+          <SettingsCard
+            title={S.ontology.exportTitle}
+            hint={S.ontology.exportHint}
+            action={
+              <Button variant="secondary" size="sm" onClick={exportOntology}>
+                <Download size={14} />
+                {S.ontology.exportAction}
+              </Button>
+            }
+          />
         </div>
       )}
 
