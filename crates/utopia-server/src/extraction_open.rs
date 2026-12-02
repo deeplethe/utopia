@@ -1069,8 +1069,14 @@ pub(crate) async fn run_open(
         .collect();
     // 类别词已经绑到类的（0044 对齐第一片）：提及带着类去消解，同名不同类才分得开
     let bound_types = utopia_store::type_bindings::bound_map(pool, kb_id).await?;
-    // 被描述的东西按描述文字在本文档内复用：同一块里「the northern wing」说了三次是一个东西
+    // 被描述的东西按描述文字在本文档内复用：同一块里「the northern wing」说了三次是一个东西。
+    // 重抽也一样（#1534）：上一次在这篇里建下的同一段描述认回它，不进提示词清单
     let mut described: HashMap<String, Uuid> = HashMap::new();
+    for (text, id) in
+        utopia_store::resolution::described_entities_of_document(pool, kb_id, document_id).await?
+    {
+        described.entry(name_key(&text)).or_insert(id);
+    }
     let mut handled_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
     let mut ambiguous_bare_cache: HashMap<String, Uuid> = HashMap::new();
     let mut touched_names: HashSet<String> = HashSet::new();
