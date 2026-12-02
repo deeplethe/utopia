@@ -1710,8 +1710,10 @@ fn stated_context_window(detail: &str) -> Option<u32> {
 ///
 /// The wording differs per vendor, so the rule is about shape, not phrase: a
 /// candidate is a number the message itself calls tokens (`16384 completion
-/// tokens`, `32768 tokens`), written with or without thousands separators. Numbers
-/// the message does not call tokens are not limits: the `2024` in
+/// tokens`, `32768 tokens`), written with or without thousands separators, or the
+/// upper bound of the range DashScope and DeepSeek state instead (`Range of max_tokens
+/// should be [1, 32768]`, `the valid range of max_tokens is [1, 8192]`). Other
+/// numbers are not limits: the `2024` in
 /// `gpt-4o-mini-2024-07-18`, a status code, a request id. Of the candidates,
 /// those at or above what we sent are the echo of our own request ("whereas you
 /// provided 65536"); the largest of the rest is taken, and nothing below 1,024 is,
@@ -1736,7 +1738,11 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
         .collect();
     let mut best = None;
     for (i, word) in words.iter().enumerate() {
-        let Some(n) = number_with_separators(word) else {
+        let range_top = word
+            .trim_end_matches(['.', ',', ';', ':'])
+            .strip_suffix(']')
+            .filter(|_| i > 0 && words[i - 1].starts_with('['));
+        let Some(n) = number_with_separators(range_top.unwrap_or(word)) else {
             continue;
         };
         // 数字之后可以隔一个修饰词（completion / output / new）再到 tokens
@@ -1746,7 +1752,7 @@ fn stated_completion_ceiling(detail: &str, sent: u32) -> Option<u32> {
                 || w.trim_matches(|c: char| !c.is_ascii_alphabetic())
                     .eq_ignore_ascii_case("token")
         });
-        if says_tokens && n >= 1024 && n < sent {
+        if (says_tokens || range_top.is_some()) && n >= 1024 && n < sent {
             best = Some(best.map_or(n, |b: u32| b.max(n)));
         }
     }
@@ -3134,8 +3140,9 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
         }
     }
 
-    /// Only a number the message calls tokens is a ceiling; the rest of the digits in a
-    /// refusal are a model name, a status code, or our own request echoed back.
+    /// Outside a stated range, only a number the message calls tokens is a ceiling; the
+    /// rest of the digits in a refusal are a model name, a status code, or our own
+    /// request echoed back.
     #[test]
     fn a_stated_ceiling_is_a_number_the_message_calls_tokens() {
         let sent = MAX_COMPLETION_TOKENS;
@@ -3183,6 +3190,15 @@ data: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"
             stated_completion_ceiling("Invalid value for 'temperature': must be <= 2 tokens", sent),
             None,
             "a message that is not about max_tokens is left alone"
+        );
+    }
+
+    #[test]
+    fn a_stated_ceiling_can_be_the_top_of_a_range() {
+        let sent = MAX_COMPLETION_TOKENS;
+        assert_eq!(
+            stated_completion_ceiling("<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 32768]", sent),
+            Some(32_768)
         );
     }
 
