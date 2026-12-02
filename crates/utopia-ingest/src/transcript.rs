@@ -13,7 +13,6 @@
 use crate::provenance::{Origin, Provenance, Segment};
 use crate::reading::{Place, Reading, Region};
 use crate::{NoSpeakers, Unreadable};
-use anyhow::Context;
 use serde_json::{json, Value};
 
 /// 读转写结果。有一句带字却没有说话人，整份拒收
@@ -37,14 +36,14 @@ pub fn reading(response: &Value, model: &str) -> anyhow::Result<Reading> {
             _ => return Err(NoSpeakers.into()),
         };
         let number = index + 1;
-        let start_ms = millis(&seg["start"])
-            .with_context(|| format!("Transcription segment {number} has an invalid start time"))?;
-        let end_ms = millis(&seg["end"])
-            .with_context(|| format!("Transcription segment {number} has an invalid end time"))?;
-        anyhow::ensure!(
-            end_ms >= start_ms,
-            "Transcription segment {number} ends before it starts"
-        );
+        let invalid_time =
+            |reason: &str| Unreadable(format!("Transcription segment {number} {reason}"));
+        let start_ms =
+            millis(&seg["start"]).ok_or_else(|| invalid_time("has an invalid start time"))?;
+        let end_ms = millis(&seg["end"]).ok_or_else(|| invalid_time("has an invalid end time"))?;
+        if end_ms < start_ms {
+            return Err(invalid_time("ends before it starts").into());
+        }
         let start = text.len();
         if last_speaker.as_deref() == Some(speaker.as_str()) {
             text.push(' ');
@@ -180,7 +179,9 @@ mod tests {
             } else {
                 segment[field] = value;
             }
-            let message = reading(&input, "model").unwrap_err().to_string();
+            let err = reading(&input, "model").unwrap_err();
+            assert!(err.is::<Unreadable>(), "{err}");
+            let message = err.to_string();
             assert!(message.contains("segment 2"), "{message}");
             assert!(message.contains(problem), "{message}");
         }
