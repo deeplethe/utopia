@@ -14,15 +14,42 @@ use std::time::Duration;
 /// 不是"有多少个任务槽位"；worker 再往上提时该重量的是前者。
 const DEFAULT_MAX_CONNECTIONS: u32 = 32;
 
-pub async fn connect(database_url: &str, max_connections: Option<u32>) -> anyhow::Result<PgPool> {
-    let max = max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS).max(2);
-    let pool = PgPoolOptions::new()
-        .max_connections(max)
+fn pool_options(max_connections: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
         // 取不到连接时早点响亮地失败，而不是把请求悬在默认的 30 秒上——
         // 池子配小了要看得出来是池子的问题
         .acquire_timeout(Duration::from_secs(10))
+}
+
+/// 交互读的池子取主池的四分之一，至少 2 个
+pub fn interactive_pool_size(main_max_connections: u32) -> u32 {
+    (main_max_connections / 4).max(2)
+}
+
+/// 交互读（工具调用、图的读路由）用的池子：每个连接上都设了 `statement_timeout`，到点由 Postgres 自己取消。
+/// 客户端超时只是不再等，查询还在库里跑，所以要服务端来管
+pub async fn connect_interactive(
+    database_url: &str,
+    max_connections: u32,
+    statement_timeout: Duration,
+) -> anyhow::Result<PgPool> {
+    let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
+    Ok(pool_options(max_connections)
+        .after_connect(move |connection, _meta| {
+            let set_timeout = set_timeout.clone();
+            Box::pin(async move {
+                sqlx::query(&set_timeout).execute(connection).await?;
+                Ok(())
+            })
+        })
         .connect(database_url)
-        .await?;
+        .await?)
+}
+
+pub async fn connect(database_url: &str, max_connections: Option<u32>) -> anyhow::Result<PgPool> {
+    let max = max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS).max(2);
+    let pool = pool_options(max).connect(database_url).await?;
     tracing::info!(max_connections = max, "数据库连接池已建立");
     Ok(pool)
 }
@@ -31,3 +58,7 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     sqlx::migrate!("../../migrations").run(pool).await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "db_interactive_tests.rs"]
+mod interactive_tests;

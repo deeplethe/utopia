@@ -85,7 +85,7 @@ pub async fn overview(
         .unwrap_or(GRAPH_NODE_CAP)
         .clamp(10, GRAPH_NODE_CAP_MAX);
     let (nodes, edges, total_nodes, total_edges) =
-        utopia_store::graph::overview(&state.pool, kb_id, limit, at, as_of).await?;
+        utopia_store::graph::overview(&state.interactive_pool, kb_id, limit, at, as_of).await?;
     Ok(Json(json!({
         "nodes": nodes, "edges": edges,
         "total_nodes": total_nodes, "total_edges": total_edges,
@@ -113,7 +113,7 @@ pub async fn neighborhood(
     let at = parse_instant("at", q.at.as_deref())?;
     let as_of = parse_instant("as_of", q.as_of.as_deref())?;
     let (nodes, edges) = utopia_store::graph::neighborhood(
-        &state.pool,
+        &state.interactive_pool,
         kb_id,
         q.entity,
         q.hops.unwrap_or(2),
@@ -155,7 +155,7 @@ pub async fn search_entities(
     // 一并回总数：「宁分勿合」本来就会造出一堆同名，固定十条时想找的那个
     // 可能根本不在这十条里，而界面上看不出来
     let (entities, total) = utopia_store::graph::search_entities(
-        &state.pool,
+        &state.interactive_pool,
         kb_id,
         &query.q,
         query.limit.unwrap_or(10).clamp(1, 100),
@@ -185,26 +185,39 @@ pub async fn entity_detail(
     // 世界轴不过滤（at = None）：面板要的是整条时间线，「此刻成立」那一档由前端
     // 按 holds_from / holds_to 分出来（0022）
     let (entity, facts) =
-        utopia_store::graph::entity_detail(&state.pool, kb_id, entity_id, None, as_of).await?;
+        utopia_store::graph::entity_detail(&state.interactive_pool, kb_id, entity_id, None, as_of)
+            .await?;
     // 推出来的那些**单独回一个键**，不掺进 `facts`。前端据此给它们自己的一档：
     // 一条派生边跟一条断言边混在同一个列表里，用户看不出「这条是文档里写的」
     // 和「这条是引擎推的」的区别，而那正是推理会污染知识的样子
     // 同一个 as_of（#549）：回放中的面板上，派生那一档也是**当时**推出的
-    let derived =
-        utopia_store::reasoning::derived_for_entity(&state.pool, kb_id, entity_id, None, as_of)
-            .await?;
+    let derived = utopia_store::reasoning::derived_for_entity(
+        &state.interactive_pool,
+        kb_id,
+        entity_id,
+        None,
+        as_of,
+    )
+    .await?;
     // 同名的那些**打开面板时就给**，不是等改名之后才回。
     //
     // 从前它只随 `update_entity` 的响应回来，于是「把同名的合并进来」这个动作
     // 只有先改一次名才够得着——而两个张伟并存是「宁分勿合」的正当产物，不是
     // 改名改出来的。合并入口该长在能看见同名的地方。
     let same_name =
-        utopia_store::graph::same_name_peers(&state.pool, kb_id, entity_id, as_of).await?;
+        utopia_store::graph::same_name_peers(&state.interactive_pool, kb_id, entity_id, as_of)
+            .await?;
     // 没落地的派生（0017 §3）也单独一个键：它们连 `derived_facts` 都不在
-    let blocked =
-        utopia_store::reasoning::blocked_for_entity(&state.pool, kb_id, entity_id, as_of).await?;
+    let blocked = utopia_store::reasoning::blocked_for_entity(
+        &state.interactive_pool,
+        kb_id,
+        entity_id,
+        as_of,
+    )
+    .await?;
     // 名字也单独一个键（0041）：本名、简称、曾用名，各带出处与有效期
-    let names = utopia_store::names::for_entity(&state.pool, kb_id, entity_id, as_of).await?;
+    let names =
+        utopia_store::names::for_entity(&state.interactive_pool, kb_id, entity_id, as_of).await?;
     Ok(Json(json!({
         "entity": entity, "facts": facts, "names": names,
         "derived": derived, "blocked": blocked, "same_name": same_name,
@@ -527,7 +540,8 @@ pub async fn fact_evidence(
     Path((kb_id, fact_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_reader_kb(&state, &reader, kb_id).await?;
-    let evidence = utopia_store::graph::fact_evidence(&state.pool, kb_id, fact_id).await?;
+    let evidence =
+        utopia_store::graph::fact_evidence(&state.interactive_pool, kb_id, fact_id).await?;
     Ok(Json(json!({ "evidence": evidence })))
 }
 
@@ -539,7 +553,7 @@ pub async fn derived_proof(
     Path((kb_id, derived_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Viewer).await?;
-    let proof = utopia_store::reasoning::proof(&state.pool, kb_id, derived_id).await?;
+    let proof = utopia_store::reasoning::proof(&state.interactive_pool, kb_id, derived_id).await?;
     Ok(Json(json!({ "proof": proof })))
 }
 
@@ -551,7 +565,9 @@ pub async fn blocked_proof(
     Path((kb_id, violation_id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Viewer).await?;
-    let steps = utopia_store::reasoning::blocked_proof(&state.pool, kb_id, violation_id).await?;
+    let steps =
+        utopia_store::reasoning::blocked_proof(&state.interactive_pool, kb_id, violation_id)
+            .await?;
     Ok(Json(json!({ "steps": steps })))
 }
 
@@ -638,7 +654,13 @@ pub async fn entity_history(
     require_reader_kb(&state, &reader, kb_id).await?;
     let per = q.per.clamp(1, 200);
     let page = q.page.max(0);
-    let (events, total) =
-        utopia_store::graph::entity_history(&state.pool, kb_id, entity_id, per, page * per).await?;
+    let (events, total) = utopia_store::graph::entity_history(
+        &state.interactive_pool,
+        kb_id,
+        entity_id,
+        per,
+        page * per,
+    )
+    .await?;
     Ok(Json(json!({ "events": events, "total": total })))
 }

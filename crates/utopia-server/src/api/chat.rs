@@ -1286,6 +1286,14 @@ fn terminal_reasoning(reasoning: Option<String>) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// 兜底检索没成：超时就照实说超时，好让人知道再试一次可能就行
+fn document_search_failure(error: &utopia_core::AppError) -> Failure {
+    match error.is_timeout() {
+        true => Failure::new("timed_out", crate::error::TIMED_OUT),
+        false => Failure::new("search_failed", "Could not search the documents."),
+    }
+}
+
 /// 降级路径：端点不支持工具调用时的一次性 RAG 注入。
 /// 检索一次、把来源塞进系统提示、流式作答、落库
 fn legacy_rag(
@@ -1302,7 +1310,7 @@ fn legacy_rag(
             Ok(chunks) => chunks,
             Err(error) => {
                 tracing::warn!(%error, "fallback document retrieval failed");
-                yield ProducerEvent::Outcome(Err(Failure::new("search_failed", "Could not search the documents.")));
+                yield ProducerEvent::Outcome(Err(document_search_failure(&error)));
                 return;
             }
         };
@@ -1644,6 +1652,27 @@ pub async fn delete_conversation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timed_out_fallback_search_answers_timed_out_and_another_failure_search_failed() {
+        let answer = |error| {
+            let failure = document_search_failure(&error);
+            (failure.code, failure.message)
+        };
+        assert_eq!(
+            [
+                answer(utopia_core::AppError::Db(sqlx::Error::PoolTimedOut)),
+                answer(utopia_core::AppError::NotFound),
+            ],
+            [
+                ("timed_out", crate::error::TIMED_OUT.to_string()),
+                (
+                    "search_failed",
+                    "Could not search the documents.".to_string()
+                ),
+            ]
+        );
+    }
 
     // --- check_call ---------------------------------------------------------
 
