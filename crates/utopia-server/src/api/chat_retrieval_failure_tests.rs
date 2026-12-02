@@ -61,6 +61,7 @@ async fn mapping_and_document_retrieval_failures_have_distinct_safe_codes() -> a
             .connect_with((*f.pool.connect_options()).clone())
             .await?;
         f.state.pool = pool.clone();
+        f.state.interactive_pool = pool.clone();
         let result = async {
             let sse = f.ask("What is the revenue?").await?;
             assert_eq!(sse.matches("event: error").count(), 1, "{sse}");

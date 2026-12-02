@@ -2599,7 +2599,7 @@ async fn failed_document_chunks_do_not_become_a_successful_empty_document() -> a
         .await?
         .is_some());
     let mut state = f.state.clone();
-    state.pool = pool.clone();
+    state.interactive_pool = pool.clone();
     let ctx = ToolCtx {
         state: &state,
         kb_id: f.kb,
