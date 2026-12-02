@@ -64,6 +64,9 @@ use utopia_core::config::AppConfig;
 use utopia_search::SearchIndex;
 use uuid::Uuid;
 
+/// Postgres 取消超过这么久的交互读（工具调用、图的读路由）
+const INTERACTIVE_STATEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 记忆那条路带着「谁说的」（0015、0026）；别的任务没有这两个字段，
 /// 读到默认值本就该如此
 fn payload_proposer(payload: &serde_json::Value) -> utopia_core::models::Proposer {
@@ -206,7 +209,15 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret);
+    let interactive_pool = utopia_store::db::connect_interactive(
+        &cfg.database_url,
+        utopia_store::db::interactive_pool_size(pool.options().get_max_connections()),
+        INTERACTIVE_STATEMENT_TIMEOUT,
+    )
+    .await
+    .map_err(explain_db_error)?;
+    let state = AppState::new(pool.clone(), &cfg, search, jwt_secret)
+        .with_interactive_pool(interactive_pool);
     api::oidc_routes::warn_about_password_login(&state);
     api::oidc_routes::warn_about_scopes();
 

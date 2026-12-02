@@ -32,6 +32,8 @@
 //! - `an_idle_worker_claims_one_job_while_memory_is_short`：同上，内存读数由测试给。
 //! - `the_worker_reports_the_outcome_it_persists`：同样起真实的 `run_worker`，同样会认领
 //!   库里任何排队任务，不是自己的就报错；panic 与推迟窗口已过两种情形合在一个测试里，免得并行抢任务。
+//! - `a_vector_search_probes_on_its_own_connection`：pgvector 能不能迭代扫描，进程内只记一次；
+//!   测试要看第一次探的样子，和别的测试同一个进程就可能已经记住了。
 //!
 //! 新加测试默认放这个目录；只有碰上面那类全局状态时才放顶层，并在这里补一行为什么。
 mod a_batch_decides_like_a_person;

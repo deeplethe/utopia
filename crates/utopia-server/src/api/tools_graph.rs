@@ -12,8 +12,8 @@
 //! 写在结果最上面，模型不同意就拿 id 再来一次。
 
 use super::tools::{
-    entity_facts_detail, fact_line, just_before, literal_text, page_offset, parse_when, Step,
-    ToolCtx, ToolResult, ToolSink,
+    entity_facts_detail, fact_line, just_before, literal_text, optional_read, page_offset,
+    parse_when, read_failure, Step, ToolCtx, ToolResult, ToolSink,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -103,7 +103,7 @@ struct Resolved {
 
 enum ResolveError {
     Unresolved(String),
-    ReadFailed,
+    ReadFailed(String),
 }
 
 async fn resolve(
@@ -127,9 +127,11 @@ async fn resolve(
     }
     let (hits, _) = lookup(ctx, raw).await.map_err(|e| {
         tracing::warn!(error = %e, "Entity lookup failed");
-        ResolveError::ReadFailed
+        ResolveError::ReadFailed(read_failure(&e, "Could not look up entities."))
     })?;
-    let (ranked, by_question) = rank_by_question(ctx, sink, rank(hits, raw), raw).await;
+    let (ranked, by_question) = rank_by_question(ctx, sink, rank(hits, raw), raw)
+        .await
+        .map_err(ResolveError::ReadFailed)?;
     let Some(first) = ranked.first() else {
         return Err(ResolveError::Unresolved(format!(
             "no entity named \"{raw}\" in this base"
@@ -224,23 +226,21 @@ impl Evidence {
         ctx: &ToolCtx<'_>,
         fact_ids: Vec<Uuid>,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         if !ctx.has_source_list() {
-            return Self(HashMap::new());
+            return Ok(Self(HashMap::new()));
         }
-        match utopia_store::graph::first_live_evidence(&ctx.state.pool, ctx.kb_id, &fact_ids, as_of)
-            .await
-        {
-            Ok(rows) => Self(
-                rows.into_iter()
-                    .map(|(fact, chunk, quote)| (fact, (chunk, quote)))
-                    .collect(),
-            ),
-            Err(e) => {
-                tracing::warn!(error = %e, "Evidence lookup for citation marks failed");
-                Self(HashMap::new())
-            }
-        }
+        let rows = optional_read(
+            utopia_store::graph::first_live_evidence(ctx.reads(), ctx.kb_id, &fact_ids, as_of)
+                .await,
+            "Evidence lookup for citation marks",
+        )?;
+        Ok(Self(
+            rows.unwrap_or_default()
+                .into_iter()
+                .map(|(fact, chunk, quote)| (fact, (chunk, quote)))
+                .collect(),
+        ))
     }
 
     /// 关上这一行的那一行的号（#970 第二步）：推出来的终点在那条事实的原句里写着
@@ -284,14 +284,17 @@ pub async fn find_entities(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
         Err(e) => {
             tracing::warn!(error = %e, "Entity lookup failed");
             return ToolResult::new(
-                "Could not look up entities.".into(),
+                read_failure(&e, "Could not look up entities."),
                 Step::new("entity", name, "failed").status("failed").json(),
             )
             .error();
         }
     };
     let read = hits.len();
-    let (ranked, by_question) = rank_by_question(ctx, sink, rank(hits, &name), &name).await;
+    let (ranked, by_question) = match rank_by_question(ctx, sink, rank(hits, &name), &name).await {
+        Ok(ranked) => ranked,
+        Err(text) => return read_failed("entity", text),
+    };
     let clear = by_question || dominant(&ranked, &name);
     let mut text = if ranked.is_empty() {
         "No matching entities.".to_string()
@@ -471,7 +474,7 @@ async fn lookup(
     // 现在算——和现状一致，回放图上的搜索框另走 `/kbs/{id}/entities` 自己挂
     // 时刻
     let (hits, total) =
-        utopia_store::graph::search_entities(&ctx.state.pool, ctx.kb_id, raw, 8, 0, None, false)
+        utopia_store::graph::search_entities(ctx.reads(), ctx.kb_id, raw, 8, 0, None, false)
             .await?;
     if !hits.is_empty() {
         return Ok((hits, Some(total)));
@@ -483,7 +486,7 @@ async fn lookup(
     let mut pool: Vec<GraphNode> = Vec::new();
     for w in &words {
         let (found, _) =
-            utopia_store::graph::search_entities(&ctx.state.pool, ctx.kb_id, w, 40, 0, None, false)
+            utopia_store::graph::search_entities(ctx.reads(), ctx.kb_id, w, 40, 0, None, false)
                 .await?;
         for n in found {
             if !pool.iter().any(|p| p.id == n.id) {
@@ -510,6 +513,11 @@ pub(super) fn word_score(name: &str, words: &[&str]) -> usize {
         .count()
 }
 
+/// 一次可有可无的读超时了：整次调用失败，不回一个悄悄变薄的答案
+fn read_failed(step: &str, text: String) -> ToolResult {
+    ToolResult::new(text, Step::new(step, "?", "failed").status("failed").json()).error()
+}
+
 /// 同名候选按问题排：用户的问题嵌成向量，与候选的上下文画像比，近的在前。问题一轮
 /// 只嵌一次（`embed_once`）：这一轮里每按名字查一次实体都会走到这里，句子却是同一句。
 /// 精确命中仍在前（问 OpenAI 就先给叫 OpenAI 的），画像只在同一档里排序。
@@ -519,24 +527,26 @@ async fn rank_by_question(
     sink: &mut ToolSink,
     ranked: Vec<GraphNode>,
     query: &str,
-) -> (Vec<GraphNode>, bool) {
+) -> Result<(Vec<GraphNode>, bool), String> {
     if ranked.len() < 2 {
-        return (ranked, false);
+        return Ok((ranked, false));
     }
     let Some(question) = ctx.question else {
-        return (ranked, false);
+        return Ok((ranked, false));
     };
-    let Some(vec) = ctx.embed_once(sink, question).await else {
-        return (ranked, false);
+    let Some(vec) = ctx.embed_once(sink, question).await? else {
+        return Ok((ranked, false));
     };
     let ids: Vec<Uuid> = ranked.iter().map(|n| n.id).collect();
-    let Ok(dist) =
-        utopia_store::graph::profile_distances(&ctx.state.pool, ctx.kb_id, &ids, &vec).await
+    let Some(dist) = optional_read(
+        utopia_store::graph::profile_distances(ctx.reads(), ctx.kb_id, &ids, &vec).await,
+        "Profile distance ranking",
+    )?
     else {
-        return (ranked, false);
+        return Ok((ranked, false));
     };
     let dist: HashMap<Uuid, f64> = dist.into_iter().collect();
-    (reorder_by_distance(ranked, query, &dist), true)
+    Ok((reorder_by_distance(ranked, query, &dist), true))
 }
 
 /// 纯函数：精确命中的一档在前；档内按画像距离升序，没有画像的垫底；再按事实数
@@ -566,26 +576,34 @@ pub(super) fn reorder_by_distance(
 const PREDICATE_DISTANCE: f32 = 0.45;
 const PREDICATE_CANDIDATES: i64 = 5;
 
-async fn aligned_predicates(ctx: &ToolCtx<'_>, sink: &mut ToolSink, word: &str) -> Vec<String> {
-    let Some(vec) = ctx.embed_once(sink, word).await else {
-        return Vec::new();
+async fn aligned_predicates(
+    ctx: &ToolCtx<'_>,
+    sink: &mut ToolSink,
+    word: &str,
+) -> Result<Vec<String>, String> {
+    let Some(vec) = ctx.embed_once(sink, word).await? else {
+        return Ok(Vec::new());
     };
-    let near = utopia_store::ontology::nearest_relation_types(
-        &ctx.state.pool,
-        ctx.kb_id,
-        &vec,
-        PREDICATE_CANDIDATES,
-        None,
-    )
-    .await
+    let near = optional_read(
+        utopia_store::ontology::nearest_relation_types(
+            ctx.reads(),
+            ctx.kb_id,
+            &vec,
+            PREDICATE_CANDIDATES,
+            None,
+        )
+        .await,
+        "Predicate alignment",
+    )?
     .unwrap_or_default();
     for c in &near {
         tracing::debug!(word, key = c.key, distance = c.distance, "谓词对齐候选");
     }
-    near.into_iter()
+    Ok(near
+        .into_iter()
         .filter(|c| c.distance <= PREDICATE_DISTANCE)
         .map(|c| c.key)
-        .collect()
+        .collect())
 }
 
 /// 过滤；谓词按子串对不上时向量对齐一次，回一句说明给结果开头
@@ -594,20 +612,20 @@ async fn filtered<'f>(
     sink: &mut ToolSink,
     facts: &'f [EntityFact],
     filter: &FactFilter<'_>,
-) -> (Vec<&'f EntityFact>, Option<String>) {
+) -> Result<(Vec<&'f EntityFact>, Option<String>), String> {
     let kept: Vec<&EntityFact> = facts.iter().filter(|f| filter.keeps(f)).collect();
     let Some(word) = filter.predicate else {
-        return (kept, None);
+        return Ok((kept, None));
     };
     if !kept.is_empty() || facts.is_empty() {
-        return (kept, None);
+        return Ok((kept, None));
     }
     let keys: HashSet<String> = aligned_predicates(ctx, sink, word)
-        .await
+        .await?
         .into_iter()
         .collect();
     if keys.is_empty() {
-        return (kept, None);
+        return Ok((kept, None));
     }
     let widened = FactFilter {
         predicate: None,
@@ -622,7 +640,7 @@ async fn filtered<'f>(
     let mut names: Vec<&str> = keys.iter().map(String::as_str).collect();
     names.sort();
     let note = format!("predicate \"{word}\" read as {}", names.join(", "));
-    (kept, Some(note))
+    Ok((kept, Some(note)))
 }
 
 #[derive(Clone, Copy)]
@@ -691,9 +709,9 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
         .unwrap_or("");
     let who = match resolve(ctx, sink, raw).await {
         Ok(r) => r,
-        Err(ResolveError::ReadFailed) => {
+        Err(ResolveError::ReadFailed(text)) => {
             return ToolResult::new(
-                "Could not look up entities.".into(),
+                text,
                 Step::new("facts", "?", "failed").status("failed").json(),
             )
             .error();
@@ -714,19 +732,19 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
     let filter = FactFilter::from_args(args);
     let limit = limit_of(args, FACTS_DEFAULT);
     let (node, facts) =
-        match utopia_store::graph::entity_detail(&ctx.state.pool, ctx.kb_id, who.id, m.at, m.as_of)
+        match utopia_store::graph::entity_detail(ctx.reads(), ctx.kb_id, who.id, m.at, m.as_of)
             .await
         {
             Ok(detail) => detail,
             Err(e) => {
                 let text = if matches!(e, utopia_core::AppError::NotFound) {
-                    "Entity not found."
+                    "Entity not found.".to_string()
                 } else {
                     tracing::warn!(error = %e, "Entity facts lookup failed");
-                    "Could not read the entity facts."
+                    read_failure(&e, "Could not read the entity facts.")
                 };
                 return ToolResult::new(
-                    text.into(),
+                    text,
                     Step::new("facts", "?", "failed").status("failed").json(),
                 )
                 .error();
@@ -740,7 +758,7 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
     let derived = match
         // 两根轴一起传（#549）：as_of 回到三月，派生也回到三月
         utopia_store::reasoning::derived_for_entity(
-            &ctx.state.pool,
+            ctx.reads(),
             ctx.kb_id,
             who.id,
             m.at,
@@ -750,7 +768,7 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
             Ok(derived) => derived,
             Err(e) => {
                 tracing::warn!(error = %e, "Derived facts lookup failed");
-                return ToolResult::new("Could not read the derived facts.".into(),
+                return ToolResult::new(read_failure(&e, "Could not read the derived facts."),
                     Step::new("facts", node.name, "failed").status("failed").json()).error();
             }
         };
@@ -768,13 +786,17 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
         .collect();
 
     // 名字单独一行（0041）：「海探1」和「海洋探测器1号」是同一个，模型答题时要知道
-    let names = utopia_store::names::for_entity(&ctx.state.pool, ctx.kb_id, who.id, m.as_of)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "Entity names lookup failed");
-            Vec::new()
-        });
-    let (kept, aligned) = filtered(ctx, sink, &facts, &filter).await;
+    let names = match optional_read(
+        utopia_store::names::for_entity(ctx.reads(), ctx.kb_id, who.id, m.as_of).await,
+        "Entity names lookup",
+    ) {
+        Ok(names) => names.unwrap_or_default(),
+        Err(text) => return read_failed("facts", text),
+    };
+    let (kept, aligned) = match filtered(ctx, sink, &facts, &filter).await {
+        Ok(kept) => kept,
+        Err(text) => return read_failed("facts", text),
+    };
     let shown: Vec<&EntityFact> = kept.iter().copied().skip(offset).take(limit).collect();
     let end = offset + shown.len();
     let next_offset = (end < kept.len()).then_some(end);
@@ -824,7 +846,10 @@ pub async fn entity_facts(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) 
         }
         lines.push(head);
         let ids = with_closers(shown.iter().copied());
-        let evidence = Evidence::load(ctx, ids, m.as_of).await;
+        let evidence = match Evidence::load(ctx, ids, m.as_of).await {
+            Ok(evidence) => evidence,
+            Err(text) => return read_failed("facts", text),
+        };
         let shown_owned: Vec<EntityFact> = shown.iter().map(|f| (*f).clone()).collect();
         for (key, group) in grouped(&shown_owned) {
             lines.push(format!("## {key} ({})", group.len()));
@@ -906,9 +931,9 @@ pub async fn neighbors(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> 
         .unwrap_or("");
     let who = match resolve(ctx, sink, raw).await {
         Ok(r) => r,
-        Err(ResolveError::ReadFailed) => {
+        Err(ResolveError::ReadFailed(text)) => {
             return ToolResult::new(
-                "Could not look up entities.".into(),
+                text,
                 Step::new("neighbors", "?", "failed")
                     .status("failed")
                     .json(),
@@ -928,7 +953,7 @@ pub async fn neighbors(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> 
     let filter = FactFilter::from_args(args);
     let limit = limit_of(args, NEIGHBORS_DEFAULT);
     let (node, facts) =
-        match utopia_store::graph::entity_detail(&ctx.state.pool, ctx.kb_id, who.id, m.at, m.as_of)
+        match utopia_store::graph::entity_detail(ctx.reads(), ctx.kb_id, who.id, m.at, m.as_of)
             .await
         {
             Ok(detail) => detail,
@@ -943,7 +968,7 @@ pub async fn neighbors(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> 
             Err(e) => {
                 tracing::warn!(error = %e, "Entity neighbors lookup failed");
                 return ToolResult::new(
-                    "Could not read the entity facts.".into(),
+                    read_failure(&e, "Could not read the entity facts."),
                     Step::new("neighbors", "?", "failed")
                         .status("failed")
                         .json(),
@@ -953,7 +978,10 @@ pub async fn neighbors(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> 
         };
     remember(sink, &node);
     // 邻居是对端**实体**；属性值不算邻居，entity_facts 里有
-    let (matched, aligned) = filtered(ctx, sink, &facts, &filter).await;
+    let (matched, aligned) = match filtered(ctx, sink, &facts, &filter).await {
+        Ok(matched) => matched,
+        Err(text) => return read_failed("neighbors", text),
+    };
     let linked: Vec<&EntityFact> = matched
         .into_iter()
         .filter(|f| f.other_id.is_some())
@@ -989,7 +1017,10 @@ pub async fn neighbors(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> 
         ));
     } else {
         let ids = with_closers(shown.iter());
-        let evidence = Evidence::load(ctx, ids, m.as_of).await;
+        let evidence = match Evidence::load(ctx, ids, m.as_of).await {
+            Ok(evidence) => evidence,
+            Err(text) => return read_failed("neighbors", text),
+        };
         let groups = grouped(&shown);
         // 数的是对端实体，不是事实：同一条边常是两条事实（一条带日期一条不带）
         let entities: HashSet<Uuid> = linked.iter().filter_map(|f| f.other_id).collect();
@@ -1048,9 +1079,9 @@ pub async fn timeline(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> T
         .unwrap_or("");
     let who = match resolve(ctx, sink, raw).await {
         Ok(r) => r,
-        Err(ResolveError::ReadFailed) => {
+        Err(ResolveError::ReadFailed(text)) => {
             return ToolResult::new(
-                "Could not look up entities.".into(),
+                text,
                 Step::new("timeline", "?", "failed").status("failed").json(),
             )
             .error();
@@ -1068,7 +1099,7 @@ pub async fn timeline(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> T
     let filter = FactFilter::from_args(args);
     let limit = limit_of(args, TIMELINE_DEFAULT);
     let (node, facts) =
-        match utopia_store::graph::entity_detail(&ctx.state.pool, ctx.kb_id, who.id, None, m.as_of)
+        match utopia_store::graph::entity_detail(ctx.reads(), ctx.kb_id, who.id, None, m.as_of)
             .await
         {
             Ok(detail) => detail,
@@ -1083,7 +1114,7 @@ pub async fn timeline(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> T
             Err(e) => {
                 tracing::warn!(error = %e, "Entity timeline lookup failed");
                 return ToolResult::new(
-                    "Could not read the entity facts.".into(),
+                    read_failure(&e, "Could not read the entity facts."),
                     Step::new("timeline", "?", "failed").status("failed").json(),
                 )
                 .error();
@@ -1092,7 +1123,10 @@ pub async fn timeline(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> T
     remember(sink, &node);
     // 只要**说出了世界时间**的事实。没日期的那些起点是摄取时刻，排进时间线只会
     // 把一篇文章的日期当成事件的日期
-    let (matched, aligned) = filtered(ctx, sink, &facts, &filter).await;
+    let (matched, aligned) = match filtered(ctx, sink, &facts, &filter).await {
+        Ok(matched) => matched,
+        Err(text) => return read_failed("timeline", text),
+    };
     let mut dated: Vec<&EntityFact> = matched
         .into_iter()
         .filter(|f| f.valid_from.is_some())
@@ -1136,7 +1170,10 @@ pub async fn timeline(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value) -> T
         }
         lines.push(head);
         let ids = with_closers(shown.iter().copied());
-        let evidence = Evidence::load(ctx, ids, m.as_of).await;
+        let evidence = match Evidence::load(ctx, ids, m.as_of).await {
+            Ok(evidence) => evidence,
+            Err(text) => return read_failed("timeline", text),
+        };
         for f in &shown {
             let stamp = crate::time_text::world(
                 f.valid_from.expect("dated"),
@@ -1239,9 +1276,9 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
                 }
                 ends.push(r);
             }
-            Err(ResolveError::ReadFailed) => {
+            Err(ResolveError::ReadFailed(text)) => {
                 return ToolResult::new(
-                    "Could not look up entities.".into(),
+                    text,
                     Step::new("path", "?", "failed").status("failed").json(),
                 )
                 .error();
@@ -1267,7 +1304,7 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
         ..Limits::default()
     };
     let paths = match utopia_store::paths::paths_between(
-        &ctx.state.pool,
+        ctx.reads(),
         ctx.kb_id,
         ends[0].id,
         ends[1].id,
@@ -1281,7 +1318,7 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
         Err(e) => {
             tracing::warn!(error = %e, "Path search failed");
             return ToolResult::new(
-                "Could not search paths.".into(),
+                read_failure(&e, "Could not search paths."),
                 Step::new("path", "?", "failed").status("failed").json(),
             )
             .error();
@@ -1300,7 +1337,7 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
             }
             continue;
         }
-        match utopia_store::graph::entity_node(&ctx.state.pool, ctx.kb_id, end.id, m.as_of).await {
+        match utopia_store::graph::entity_node(ctx.reads(), ctx.kb_id, end.id, m.as_of).await {
             Ok(Some(node)) => end.name = node.name,
             Ok(None) => {
                 return ToolResult::new(
@@ -1316,7 +1353,7 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
             Err(e) => {
                 tracing::warn!(error = %e, "Entity lookup failed");
                 return ToolResult::new(
-                    "Could not look up entities.".into(),
+                    read_failure(&e, "Could not look up entities."),
                     Step::new("path", "?", "failed").status("failed").json(),
                 )
                 .error();
@@ -1362,7 +1399,10 @@ pub async fn paths_between(ctx: &ToolCtx<'_>, sink: &mut ToolSink, args: &Value)
                 .flat_map(|e| std::iter::once(e.fact_id).chain(e.closed_by_id))
         })
         .collect();
-    let evidence = Evidence::load(ctx, hops, m.as_of).await;
+    let evidence = match Evidence::load(ctx, hops, m.as_of).await {
+        Ok(evidence) => evidence,
+        Err(text) => return read_failed("path", text),
+    };
     for (i, p) in paths.iter().enumerate() {
         let text = path_text_marked(p, |fact| evidence.mark(sink, fact));
         lines.push(format!("{}. {}", i + 1, text));
