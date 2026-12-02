@@ -258,6 +258,7 @@ export const en = {
     mcpTitle: "MCP client configuration",
     mcpHint:
       "For Claude Code, Claude Desktop and other Streamable HTTP clients. This snippet connects to one knowledge base, even if the token allows all bases. Check the selected base before copying. Other clients spell the keys differently.",
+    mcpCodexHint: "Codex reads the token from an environment variable:",
     mcpBase: "Base",
     yourTokens: "Your tokens",
     noTokens: "No tokens yet.",
@@ -282,6 +283,8 @@ export const en = {
   docs: {
     /* 文档区字标：Charter——理想之城的立城宪章，与主字标同字体同字号 */
     brand: "Utopia Charter",
+    ingestTopic: "Ingest interfaces",
+    mcpTopic: "Agents over MCP",
     backTitle: "Back to Utopia",
     searchPlaceholder: "Search the docs…",
     noResults: "No matches.",
