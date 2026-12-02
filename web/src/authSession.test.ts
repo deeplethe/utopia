@@ -185,7 +185,7 @@ describe("a tab keeps a person's chat state only for that person", () => {
     expect(client.getQueryCache().getAll()).toEqual([]);
   });
 
-  it("keeps the current tab usable when both storage areas are blocked", async () => {
+  it("supports account lookup, knowledge base selection, and sign-out when both storage areas are blocked", async () => {
     await seedPreviousAccount();
     vi.stubGlobal("localStorage", blockedStorage());
     vi.stubGlobal("sessionStorage", blockedStorage());
