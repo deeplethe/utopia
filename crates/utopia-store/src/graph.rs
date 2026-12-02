@@ -1632,6 +1632,45 @@ pub async fn profile_distances(
     Ok(rows)
 }
 
+/// `search_entities` 的名字条件，写成 `e` 的 id 集合。`names` 是精确名字列表的参数位。
+///
+/// 规范名与别名各是一个 id 集合，各走各的索引（`entities_kb_name_idx`、`facts_value_text_idx`）。写成 `OR` 的话一边是子查询，
+/// 规划器只能把库里的实体扫一遍，或把所有库的事实扫一遍。
+/// 规范名那些索引只收没被合并的实体：不回放时这与 `visible` 是一回事，带上它；回放时被并者当时还在，不能带，那一支退回按库扫。
+/// 精确时 `$2` 绑着不用，参数位不挪
+fn search_matches_sql(exact: bool, replay: bool, names: usize) -> String {
+    let unmerged = if replay {
+        ""
+    } else {
+        " AND x.merged_into IS NULL"
+    };
+    if exact {
+        return format!(
+            "e.id IN (SELECT x.id FROM entities x
+                       WHERE x.kb_id = $1 AND lower(x.canonical_name) = ANY(${names}){unmerged}
+                      UNION ALL {})",
+            crate::names::named_ids(1, names),
+        );
+    }
+    format!(
+        "e.id IN (SELECT x.id FROM entities x
+                   WHERE x.kb_id = $1 AND lower(x.canonical_name) LIKE lower($2){unmerged}
+                  UNION ALL {})",
+        crate::names::names_like_ids(1, 2),
+    )
+}
+
+/// `search_entities` 的数量语句：名字列表在 `$3`，时刻（只在回放时）在 `$4`
+fn search_count_sql(exact: bool, replay: bool) -> String {
+    format!(
+        "SELECT count(*) FROM entities e
+          WHERE e.kb_id = $1 AND {visible}
+            AND {matches}",
+        visible = crate::record_axis::entity_visible_at("e", replay.then_some(4)),
+        matches = search_matches_sql(exact, replay, 3),
+    )
+}
+
 /// 按名字找实体。**一并回总数**——「宁分勿合」本来就会造出一堆同名，
 /// 固定十条的时候，想找的那个可能根本不在这十条里而界面上看不出来。
 ///
@@ -1651,35 +1690,13 @@ pub async fn search_entities(
     exact: bool,
 ) -> AppResult<(Vec<GraphNode>, i64)> {
     let pattern = format!("%{}%", text.trim());
-    let named = crate::names::has_name_like("e", 2);
     // 同名的键与召回同一种写法（`resolution` 里 `has_name_in` 的用法）：规整之后小写
     let folded_name = vec![crate::resolution::normalize_name(text).to_lowercase()];
     // 不回放时 SQL 里没有时刻参数，与从前逐字相同；回放时才多绑一个
     let visible = |param: usize| crate::record_axis::entity_visible_at("e", as_of.map(|_| param));
     let rewind = as_of.map(|_| 6);
     let same_name = crate::names::has_name_in("e", 1, 5);
-    // 精确时把规范名与别名写成一个 id 集合，各走各的索引（`entities_kb_name_idx`、
-    // `facts_value_text_idx`）。写成 `OR` 的话一边是子查询，规划器只能把库里的实体扫一遍。
-    // 规范名那个索引只收没被合并的实体：不回放时这与 `visible` 是一回事，带上它；回放时
-    // 被并者当时还在，不能带，那一支退回按库扫。`$2` 绑着不用，参数位不挪
-    let exactly_named = |names: usize| {
-        format!(
-            "e.id IN (SELECT x.id FROM entities x
-                       WHERE x.kb_id = $1 AND lower(x.canonical_name) = ANY(${names}){unmerged}
-                      UNION ALL {aliases})",
-            unmerged = if as_of.is_none() {
-                " AND x.merged_into IS NULL"
-            } else {
-                ""
-            },
-            aliases = crate::names::named_ids(1, names),
-        )
-    };
-    let matches = if exact {
-        exactly_named(5)
-    } else {
-        format!("(e.canonical_name ILIKE $2 OR {named})")
-    };
+    let replay = as_of.is_some();
     let sql = format!(
         "{} WHERE e.kb_id = $1 AND {visible}
          AND {matches}
@@ -1687,8 +1704,11 @@ pub async fn search_entities(
                   degree DESC, e.canonical_name, e.id LIMIT $3 OFFSET $4",
         node_sql(rewind, rewind),
         visible = visible(6),
+        matches = search_matches_sql(exact, replay, 5),
     );
+    // 子串搜索不复用预备语句：通用计划不看模式，一两个字的片段也会把三元组索引整个走一遍
     let mut nodes_query = sqlx::query_as::<_, GraphNode>(&sql)
+        .persistent(exact)
         .bind(kb_id)
         .bind(&pattern)
         .bind(limit)
@@ -1698,19 +1718,9 @@ pub async fn search_entities(
         nodes_query = nodes_query.bind(t);
     }
     let nodes: Vec<GraphNode> = nodes_query.fetch_all(pool).await?;
-    // 数量那条的名字列表在 `$3`，时刻挪到 `$4`
-    let count_matches = if exact {
-        exactly_named(3)
-    } else {
-        format!("(e.canonical_name ILIKE $2 OR {named})")
-    };
-    let count_sql = format!(
-        "SELECT count(*) FROM entities e
-          WHERE e.kb_id = $1 AND {visible}
-            AND {count_matches}",
-        visible = visible(4),
-    );
+    let count_sql = search_count_sql(exact, replay);
     let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql)
+        .persistent(exact)
         .bind(kb_id)
         .bind(&pattern)
         .bind(&folded_name);
@@ -2778,3 +2788,7 @@ mod temporal_shape_tests {
         .is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "graph_search_plan_tests.rs"]
+mod search_plan_tests;
