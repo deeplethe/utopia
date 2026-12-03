@@ -155,6 +155,20 @@ a chunk of origin `described` keeps its confidence ceiling
 [0040]. Until alignment, a base holds open
 statements and no typed facts, so timelines, conflicts and signature queues stay empty.
 
+**One queued extraction per document** [#1514]. A document waits for at most one untouched
+`extract_document` job per proposer. Extraction reads the document's chunks when it runs, so a
+second push, memory write or Extract that arrives while one is still queued would read what the
+first reads and is folded into it. The fold is an `ON CONFLICT ... DO UPDATE`, so it locks the
+queued job until the caller commits and a worker skips it meanwhile; a job a worker already claimed
+has left the index, and the enqueue queues a new one. The rule is a unique index on the document,
+`proposed_by` and `proposed_token` over queued jobs with no attempts. A proposer is part of the key
+because a re-extraction with a different proposer is a different request. A job that has failed once
+is not folded into: it carries a backoff and spent attempts, and a new version should not inherit
+them. Manual and bulk Extract delete the queued jobs of their documents and insert theirs, and a
+push that commits between the two wins the slot. A failed job whose twin is already queued, or whose
+older failed twin is also being requeued, stays failed on a requeue; a push that queues the twin
+while the requeue runs makes the requeue start over rather than roll back.
+
 **Memory documents** take the same path; their statements wait in `pending_facts` with phrase,
 qualifiers, time words and quote span, and a nod writes an open statement [0015, #735].
 
