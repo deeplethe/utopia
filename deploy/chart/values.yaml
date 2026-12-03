@@ -1,0 +1,58 @@
+image:
+  repository: ghcr.io/deeplethe/utopia
+  # Empty: the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Original files and the full-text index. One disk, one writer, so the
+# Deployment runs one replica and recreates rather than rolls.
+data:
+  size: 20Gi
+  storageClass: ""
+
+database:
+  # external: your own Postgres 16+ with pgvector.
+  # cloudnativepg: a CloudNativePG Cluster made by this chart (needs the operator).
+  mode: external
+  # external mode. Either name a Secret with the keys database-url and
+  # migration-url (optional), or give the URLs here and the chart writes one.
+  existingSecret: ""
+  url: ""
+  migrationUrl: ""
+  # cloudnativepg mode. The standard images ship pgvector.
+  cloudnativepg:
+    image: ghcr.io/cloudnative-pg/postgresql:16.16-standard-bookworm
+    # A kubernetes.io/basic-auth Secret with username utopia_app and the
+    # password. Empty: the chart generates one, which needs `lookup` to keep
+    # it across upgrades (not under helm template, Argo CD or Flux).
+    existingSecret: ""
+    size: 20Gi
+    storageClass: ""
+
+# Optional Secret with the keys secret-key and jwt-secret. Without it the app
+# keeps the key in the data volume and the JWT secret in the database.
+keys:
+  existingSecret: ""
+
+# Extra container environment, as Kubernetes EnvVar entries.
+extraEnv: []
+#  - name: UTOPIA_DB_MAX_CONNECTIONS
+#    value: "32"
+
+resources:
+  requests: { cpu: 250m, memory: 512Mi }
+  limits: { memory: 2Gi }
+
+service:
+  port: 80
+
+# The controller must allow request bodies up to 100 MB (uploads).
+ingress:
+  enabled: false
+  className: ""
+  host: utopia.example.com
+  # Name of the TLS Secret; empty: no tls section.
+  tlsSecretName: ""
+  # Sets UTOPIA_COOKIE_SECURE. Empty: true when tlsSecretName is set.
+  cookieSecure: ""
+  annotations: {}

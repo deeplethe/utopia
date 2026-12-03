@@ -108,6 +108,8 @@ docker compose --profile app up -d
 docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app up -d --build
 ```
 
+Kubernetes 上可用社区维护的 Helm chart，见 [`deploy/chart`](deploy/chart/README.md)。
+
 ### 本地开发
 
 ```bash

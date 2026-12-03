@@ -1,0 +1,99 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "utopia.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "utopia.labels" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: utopia
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 1516
+          env:
+            {{- if eq .Values.database.mode "cloudnativepg" }}
+            - name: UTOPIA_APP_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ include "utopia.appRoleSecret" . }}, key: password }
+            - name: UTOPIA_DATABASE_URL
+              value: postgres://utopia_app:$(UTOPIA_APP_DB_PASSWORD)@{{ .Release.Name }}-db-rw:5432/utopia
+            - name: UTOPIA_MIGRATION_URL
+              valueFrom:
+                secretKeyRef: { name: {{ .Release.Name }}-db-app, key: uri }
+            {{- else }}
+            - name: UTOPIA_DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: {{ include "utopia.dbSecret" . }}, key: database-url }
+            - name: UTOPIA_MIGRATION_URL
+              valueFrom:
+                secretKeyRef: { name: {{ include "utopia.dbSecret" . }}, key: migration-url, optional: true }
+            {{- end }}
+            {{- with .Values.keys.existingSecret }}
+            - name: UTOPIA_SECRET_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ . }}, key: secret-key, optional: true }
+            - name: UTOPIA_JWT_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ . }}, key: jwt-secret, optional: true }
+            {{- end }}
+            - name: UTOPIA_BIND_ADDR
+              value: 0.0.0.0:1516
+            - name: UTOPIA_WEB_DIST
+              value: /app/web-dist
+            - name: UTOPIA_DATA_DIR
+              value: /app/data
+            {{- $tls := and .Values.ingress.enabled .Values.ingress.tlsSecretName }}
+            - name: UTOPIA_COOKIE_SECURE
+              value: {{ toString .Values.ingress.cookieSecure | default (ternary "true" "false" (not (empty $tls))) | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - { name: data, mountPath: /app/data }
+            - { name: tmp, mountPath: /tmp }
+          # Migrations run before the port opens and can take long on a large
+          # base, so liveness waits for the startup probe.
+          startupProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            periodSeconds: 10
+            failureThreshold: 360
+          readinessProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/v1/health, port: http }
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-data
+        - name: tmp
+          emptyDir: {}

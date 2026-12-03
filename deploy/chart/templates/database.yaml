@@ -1,0 +1,65 @@
+{{- $mode := .Values.database.mode }}
+{{- if not (has $mode (list "external" "cloudnativepg")) }}
+{{- fail "database.mode must be external or cloudnativepg" }}
+{{- end }}
+{{- if and (eq $mode "external") (not .Values.database.existingSecret) }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "utopia.dbSecret" . }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+stringData:
+  database-url: {{ required "database.url or database.existingSecret is required" .Values.database.url | quote }}
+  {{- with .Values.database.migrationUrl }}
+  migration-url: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- if eq $mode "cloudnativepg" }}
+{{- $roleSecret := include "utopia.appRoleSecret" . }}
+{{- if not .Values.database.cloudnativepg.existingSecret }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $roleSecret }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $roleSecret }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+type: kubernetes.io/basic-auth
+data:
+  username: {{ "utopia_app" | b64enc }}
+  password: {{ dig "data" "password" (randAlphaNum 32 | b64enc) $existing }}
+---
+{{- end }}
+# The owner utopia runs the migrations. utopia_app must exist before the
+# first one, which grants it the tables only when the role is already there.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ .Release.Name }}-db
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+spec:
+  instances: 1
+  imageName: {{ .Values.database.cloudnativepg.image }}
+  bootstrap:
+    initdb:
+      database: utopia
+      owner: utopia
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS vector
+        - CREATE ROLE utopia_app LOGIN
+        - GRANT CONNECT ON DATABASE utopia TO utopia_app
+  managed:
+    roles:
+      - name: utopia_app
+        ensure: present
+        login: true
+        passwordSecret:
+          name: {{ $roleSecret }}
+  storage:
+    size: {{ .Values.database.cloudnativepg.size }}
+    {{- with .Values.database.cloudnativepg.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+{{- end }}
