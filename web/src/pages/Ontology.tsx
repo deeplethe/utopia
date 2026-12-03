@@ -568,13 +568,7 @@ export function Ontology() {
               relationTypes={relation_types}
               onOpenClass={(t) => setSel({ kind: "class", id: t.id })}
               onOpenProperty={(r) => setSel({ kind: "relation", id: r.id })}
-              onOpenAttribute={(a) =>
-                setEdit({
-                  kind: "attribute",
-                  typeId: a.domains[0] ?? "",
-                  existing: a,
-                })
-              }
+              onOpenAttribute={(a) => setSel({ kind: "relation", id: a.id })}
               onSeeInstances={(t) => {
                 setPanelTab("instances");
                 setSel({ kind: "class", id: t.id });
@@ -704,9 +698,7 @@ export function Ontology() {
               <div className={panelTab === "attributes" ? "" : "hidden"}>
                 <AttributesCard
                   attributes={classAttributes}
-                  onEdit={(a) =>
-                    setEdit({ kind: "attribute", typeId: selectedClass.id, existing: a })
-                  }
+                  onOpen={(a) => setSel({ kind: "relation", id: a.id })}
                   onNew={() =>
                     setEdit({ kind: "attribute", typeId: selectedClass.id, existing: null })
                   }
@@ -726,7 +718,17 @@ export function Ontology() {
                   size="sm"
                   label={S.ontology.editProperty}
                   onClick={() =>
-                    setEdit({ kind: "property", existing: selectedProp, initialDomain: null })
+                    selectedProp.kind === "attribute"
+                      ? setEdit({
+                          kind: "attribute",
+                          typeId: selectedProp.domains[0] ?? null,
+                          existing: selectedProp,
+                        })
+                      : setEdit({
+                          kind: "property",
+                          existing: selectedProp,
+                          initialDomain: null,
+                        })
                   }
                 >
                   <Pencil size={13} />
@@ -1252,11 +1254,11 @@ function RelationshipsCard({
 
 function AttributesCard({
   attributes,
-  onEdit,
+  onOpen,
   onNew,
 }: {
   attributes: RelationTypeView[];
-  onEdit: (attribute: RelationTypeView) => void;
+  onOpen: (attribute: RelationTypeView) => void;
   onNew: () => void;
 }) {
   return (
@@ -1270,7 +1272,7 @@ function AttributesCard({
             key={a.id}
             className="-mx-2"
             trailing={<span className="u-num">{S.ontology.usage(a.usage)}</span>}
-            onClick={() => onEdit(a)}
+            onClick={() => onOpen(a)}
           >
             <span className="flex items-center gap-2">
               <span className="truncate">{a.label}</span>
