@@ -105,6 +105,7 @@ mod a_source_kind_is_listed_once;
 mod a_source_reaches_only_where_it_was_granted;
 mod a_statement_is_attested_by_what_its_document_says;
 mod a_stopped_chat_is_replayed_as_incomplete;
+mod a_substring_search_matches_names_and_aliases_only;
 mod a_time_mention_is_resolved_against_its_document;
 mod a_time_mention_is_words_not_a_date;
 mod a_timeline_holds_whatever_the_order;
