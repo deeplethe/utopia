@@ -427,3 +427,78 @@ async fn restoring_the_last_deleted_source_preserves_a_later_rejection() -> anyh
         .await?;
     result
 }
+
+/// Deleting a document stops its queued and running extraction jobs: the extractor
+/// would otherwise walk every chunk, find the document gone, and idle to the end,
+/// holding a worker slot and gateway quota. Failing them here hands the slot back
+/// to live documents, and keeps the jobs visible with their stop reason.
+#[tokio::test]
+async fn deleting_a_document_stops_its_extraction_jobs() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let run = async {
+        let a = document(&pool, &f, "a.md", "sha-a").await?;
+        // one queued, one running — both should stop
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, status) VALUES
+               ('extract_document', jsonb_build_object('document_id', $1::text), 'queued'),
+               ('extract_document', jsonb_build_object('document_id', $1::text), 'running')",
+        )
+        .bind(a)
+        .execute(&pool)
+        .await?;
+        // another document's jobs stay untouched
+        let other: i64 = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, status)
+             VALUES ('extract_document', jsonb_build_object('document_id', '00000000-0000-0000-0000-000000000000'), 'queued')
+             RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        documents::delete(&pool, f.kb, a, Some(f.user)).await?;
+
+        let (stopped, err): (i64, Option<String>) = sqlx::query_as(
+            "SELECT count(*), min(last_error) FROM jobs
+              WHERE kind = 'extract_document'
+                AND payload->>'document_id' = $1::text",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stopped, 2, "both queued and running jobs for the document");
+        assert_eq!(err.as_deref(), Some("document deleted"));
+        let states: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM jobs WHERE kind = 'extract_document'
+               AND payload->>'document_id' = $1::text",
+        )
+        .bind(a)
+        .fetch_all(&pool)
+        .await?;
+        assert!(
+            states.iter().all(|s| s == "failed"),
+            "both land on failed, not deleted"
+        );
+        let untouched: String = sqlx::query_scalar(
+            "SELECT status FROM jobs WHERE id = $1",
+        )
+        .bind(other)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(untouched, "queued", "another document's job is left alone");
+        anyhow::Ok(())
+    };
+    let result = run.await;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    result
+}
