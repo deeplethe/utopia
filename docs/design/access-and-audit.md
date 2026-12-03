@@ -21,8 +21,7 @@ reading the source's push key, importing an ontology and deciding a kind word, w
 role unchanged as the ceiling; any token lists a workspace's bases; a token limited by `kb_ids`
 creates no base. These routes, document content, eight graph reads (entity search, detail,
 history, fact evidence, overview, neighbourhood, ontology, a class's instances; Viewer suffices,
-`kb_ids` answers 404), a document's extractions, the base's export (its `kb.exported` row
-names the token) and chunk search take `SessionOrToken`; apart from MCP, every other route is session-only [0014 d6, d7]. `ingest_token` on a source is a different kind: plaintext, push-only [0014].
+`kb_ids` answers 404), a document's extractions and chunk search take `SessionOrToken`; apart from MCP, every other route is session-only [0014 d6, d7]. `ingest_token` on a source is a different kind: plaintext, push-only [0014].
 
 **A client reads a pushed document back by its `external_id`.**
 `GET /kbs/{id}/sources/{sid}/documents/by-external-id?external_id=…` finds an `api` or `statements`
@@ -57,6 +56,11 @@ origin, qualifiers and PROV-O lineage to documents and rules; a fact held and va
 plain triple [0020, 0037, 0040]. The RDF mapping is the supported external read contract; a breaking
 change needs a record; MCP `structuredContent` shares the ledger UUIDs, and a documented field is
 removed or renamed only with a record [0020 revised].
+
+**The export is admin-gated.** A caller whose effective role is below Admin — a viewer's or
+editor's session or token — answers 403 and no `kb.exported` row is written; the row still names
+the downloader and, through `via_token`, the token. Tokens narrow, never widen: an admin's read
+token still exports [0014 revised 2026-11-30].
 
 ## Why
 
