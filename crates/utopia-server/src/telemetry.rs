@@ -70,6 +70,16 @@ pub fn exports_traces(env: impl Fn(&str) -> Option<String>) -> bool {
         .is_some_and(|exporter| exporter.trim().eq_ignore_ascii_case("none"))
 }
 
+pub fn grpc_requested(env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    [
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+    ]
+    .into_iter()
+    .find(|name| env(name).is_some_and(|protocol| protocol.trim().eq_ignore_ascii_case("grpc")))
+}
+
 pub fn otel_filter(env: impl Fn(&str) -> Option<String>) -> tracing_subscriber::EnvFilter {
     env("UTOPIA_OTEL_FILTER")
         .filter(|directives| !directives.trim().is_empty())
@@ -106,8 +116,8 @@ impl Drop for Telemetry {
 
 pub type TraceLayer<S> = Option<OpenTelemetryLayer<S, SdkTracer>>;
 
-/// Exports when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; the protocol comes from
-/// `OTEL_EXPORTER_OTLP_PROTOCOL` (http/protobuf by default, grpc on request) and
+/// Exports over OTLP http/protobuf when `OTEL_EXPORTER_OTLP_ENDPOINT` is set; startup fails if a
+/// `OTEL_EXPORTER_OTLP_*PROTOCOL` variable asks for grpc, since that transport is not built in.
 /// `OTEL_TRACES_EXPORTER=none` keeps metrics only. Other `OTEL_*` variables are read by the SDK.
 pub fn init<S>() -> anyhow::Result<Option<(Telemetry, TraceLayer<S>)>>
 where
@@ -115,6 +125,12 @@ where
 {
     if otlp_endpoint(|name| std::env::var(name).ok()).is_none() {
         return Ok(None);
+    }
+    if let Some(variable) = grpc_requested(|name| std::env::var(name).ok()) {
+        anyhow::bail!(
+            "{variable}=grpc is not supported: OTLP export is http/protobuf only. \
+             Unset it and point OTEL_EXPORTER_OTLP_ENDPOINT at the collector's HTTP receiver (usually port 4318)"
+        );
     }
     let mut resource = Resource::builder();
     if std::env::var_os("OTEL_SERVICE_NAME").is_none() {
@@ -162,8 +178,8 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 #[cfg(test)]
 mod tests {
     use super::{
-        exports_traces, observe_oldest_wait, observe_queue_size, otel_filter, otlp_endpoint,
-        QueueSnapshot,
+        exports_traces, grpc_requested, observe_oldest_wait, observe_queue_size, otel_filter,
+        otlp_endpoint, QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
@@ -204,6 +220,29 @@ mod tests {
     }
 
     #[test]
+    fn protocol_grpc_names_the_variable_that_asked_for_it() {
+        let lookup =
+            |name: &str| (name == "OTEL_EXPORTER_OTLP_PROTOCOL").then(|| "grpc".to_string());
+        assert_eq!(grpc_requested(lookup), Some("OTEL_EXPORTER_OTLP_PROTOCOL"));
+    }
+
+    #[test]
+    fn traces_protocol_grpc_in_capitals_is_named_too() {
+        let lookup = |name: &str| {
+            (name == "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL").then(|| " GRPC ".to_string())
+        };
+        assert_eq!(
+            grpc_requested(lookup),
+            Some("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+        );
+    }
+
+    #[test]
+    fn protocol_http_protobuf_asks_for_no_grpc() {
+        assert_eq!(grpc_requested(|_| Some("http/protobuf".to_string())), None);
+    }
+
+    #[test]
     fn traces_exporter_none_turns_trace_export_off() {
         let lookup = |name: &str| (name == "OTEL_TRACES_EXPORTER").then(|| "none".to_string());
         assert!(!exports_traces(lookup));
@@ -222,11 +261,11 @@ mod tests {
     #[test]
     fn an_endpoint_turns_export_on() {
         let lookup = |name: &str| {
-            (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| "http://collector:4317".to_string())
+            (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| "http://collector:4318".to_string())
         };
         assert_eq!(
             otlp_endpoint(lookup),
-            Some("http://collector:4317".to_string())
+            Some("http://collector:4318".to_string())
         );
     }
 
