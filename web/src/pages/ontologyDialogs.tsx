@@ -60,7 +60,7 @@ export function parentOptions(
   return out;
 }
 
-const toggleIn = (
+export const toggleIn = (
   set: React.Dispatch<React.SetStateAction<string[]>>,
   id: string,
 ) => set((v) => (v.includes(id) ? v.filter((x) => x !== id) : [...v, id]));
@@ -626,6 +626,10 @@ export function AttributeDialog({
   const [single, setSingle] = useState(existing?.functional ?? true);
   const [description, setDescription] = useState(existing?.description ?? "");
   const [host, setHost] = useState(typeId ?? "");
+  // 编辑模式下的挂靠类：属性可以从一个类换到另一个（后端 updateRelationType
+  // 本就收 domains，前端一直没给这一格）。多选保持与关系弹窗一致的交互，
+  // 但属性至少留一个类——清空会撞上 attr_needs_class。
+  const [domains, setDomains] = useState<string[]>(existing?.domains ?? []);
   const hostOpts = useMemo(() => parentOptions(allTypes, undefined), [allTypes]);
 
   const save = useMutation({
@@ -639,6 +643,7 @@ export function AttributeDialog({
             description,
             datatype,
             unit,
+            domains,
           })
         : api.createRelationType(kbId, {
             key,
@@ -699,6 +704,20 @@ export function AttributeDialog({
             options={hostOpts}
             className="w-full"
             placeholder={S.ontology.searchTypes}
+          />
+        </Field>
+      )}
+      {existing && (
+        <Field
+          label={S.ontology.attributeHost}
+          hint={S.ontology.attributeHostHint}
+        >
+          <MultiSearchSelect
+            values={domains}
+            options={hostOpts}
+            onToggle={(id) => toggleIn(setDomains, id)}
+            placeholder={S.ontology.searchTypes}
+            emptyHint={S.ontology.anyType}
           />
         </Field>
       )}
