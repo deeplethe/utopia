@@ -377,6 +377,9 @@ pub async fn update(
     if !previous.names_are_identities() && source.names_are_identities() {
         crate::name_vectors::drop_for_source(&mut tx, id).await?;
     }
+    if previous.names_are_identities() && !source.names_are_identities() {
+        crate::name_vectors::clear_for_source(&mut tx, id).await?;
+    }
     tx.commit().await?;
     opened(source)
 }

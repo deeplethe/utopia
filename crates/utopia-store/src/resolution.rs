@@ -2676,20 +2676,22 @@ pub async fn revert_merge(pool: &PgPool, kb_id: Uuid, merge_id: Uuid) -> AppResu
     // 存活行之后可能被改写过（人改区间、时间线闭合、上面的搬回），证据随行复制到了新行上，
     // 所以顺着 supersedes 删到底，跟 `with_rewrites` 同一条链。
     // 存活的名字因此不再有身份证据的话，它重新等着补向量，跟来源关掉身份名一样（0071 决定 6）
-    sqlx::query(
+    let uncopied: Vec<Uuid> = sqlx::query_scalar(
         "WITH RECURSIVE chain(fact_id, chunk_id) AS (
              SELECT * FROM unnest($1::uuid[], $2::uuid[])
              UNION
              SELECT f.id, c.chunk_id FROM facts f JOIN chain c ON f.supersedes = c.fact_id AND f.kb_id = $3
          )
          DELETE FROM fact_evidence fe USING chain c
-          WHERE fe.fact_id = c.fact_id AND fe.chunk_id = c.chunk_id",
+          WHERE fe.fact_id = c.fact_id AND fe.chunk_id = c.chunk_id
+         RETURNING fe.fact_id",
     )
     .bind(&m.copied_evidence_facts)
     .bind(&m.copied_evidence_chunks)
     .bind(kb_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::name_vectors::clear_without_identity_evidence(&mut tx, &uncopied).await?;
     sqlx::query("UPDATE facts SET invalidated_at = NULL WHERE id = ANY($1)")
         .bind(&m.invalidated_facts)
         .execute(&mut *tx)
