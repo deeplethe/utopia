@@ -1163,11 +1163,9 @@ pub async fn delete(
         "UPDATE facts f SET invalidated_at = now()
           WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND f.id = ANY($3)
             AND EXISTS (SELECT 1 FROM fact_evidence fe
-                        JOIN chunks c ON c.id = fe.chunk_id
-                        WHERE fe.fact_id = f.id AND c.document_id = $2)
+                        WHERE fe.fact_id = f.id AND fe.document_id = $2)
             AND NOT EXISTS (SELECT 1 FROM fact_evidence fe
-                            JOIN chunks c ON c.id = fe.chunk_id
-                            JOIN documents d ON d.id = c.document_id
+                            JOIN documents d ON d.id = fe.document_id
                             WHERE fe.fact_id = f.id AND d.deleted_at IS NULL)
             -- 实体的本名不随文档走（0041）：建实体时就记下了这条名字事实，这篇文档只是
             -- 给它补过出处。删掉出处，实体还叫这个名字，名字栏里不能少了它
@@ -1260,8 +1258,7 @@ async fn reattest_tx(
         "UPDATE facts f SET attested_from = e.first
            FROM (SELECT fe.fact_id, min(d.doc_time) AS first
                    FROM fact_evidence fe
-                   JOIN chunks c ON c.id = fe.chunk_id
-                   JOIN documents d ON d.id = c.document_id
+                   JOIN documents d ON d.id = fe.document_id
                   WHERE fe.fact_id = ANY($1) AND d.deleted_at IS NULL AND d.doc_time IS NOT NULL
                   GROUP BY fe.fact_id) e
           WHERE f.id = e.fact_id AND f.invalidated_at IS NULL AND f.layer <> 'open'
@@ -1292,8 +1289,7 @@ async fn lock_cited_timelines(
 ) -> AppResult<(Vec<Uuid>, Vec<crate::temporal::Timeline>)> {
     let cited_sql = "SELECT DISTINCT f.id FROM facts f
                        JOIN fact_evidence fe ON fe.fact_id = f.id
-                       JOIN chunks c ON c.id = fe.chunk_id
-                      WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND c.document_id = $2";
+                      WHERE f.kb_id = $1 AND f.invalidated_at IS NULL AND fe.document_id = $2";
     let cited: Vec<Uuid> = sqlx::query_scalar(cited_sql)
         .bind(kb_id)
         .bind(document_id)
@@ -1388,8 +1384,7 @@ async fn restore_tx(
     let shared: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "SELECT DISTINCT f.id, f.invalidated_at FROM facts f
            JOIN fact_evidence fe ON fe.fact_id = f.id
-           JOIN chunks c ON c.id = fe.chunk_id
-          WHERE f.kb_id = $1 AND c.document_id = $2 AND f.invalidated_at IS NOT NULL
+          WHERE f.kb_id = $1 AND fe.document_id = $2 AND f.invalidated_at IS NOT NULL
             AND EXISTS (SELECT 1 FROM document_deletions dd
                          JOIN documents d ON d.id = dd.document_id
                         WHERE dd.kb_id = $1 AND dd.reverted_at IS NULL
