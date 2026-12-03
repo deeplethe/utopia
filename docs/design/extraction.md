@@ -64,6 +64,17 @@ not faster, it is only honest about what silence means. A stream that ends witho
 the statements it lost would go unmentioned. A chunk that still cannot be extracted is a drop row
 (`chunk_unextracted`), so the gap survives the document being marked done.
 
+**When the worker holds back** [#1537]. Before every claim the job worker checks that the pool has
+at least two free connections and that the container's working set (cgroup v2 `memory.current`
+minus `inactive_file`) is at most 85% of its limit; if either is short it waits, for the regular
+slots and the reserved lane alike, and logs once when the pause starts and once when it ends. It
+resumes only at three free connections and 80%, so a reading that hovers at a limit does not log a
+pause and a resume on every crossing. The listener for job notifications holds one connection for
+good, so the worker never asks for more than the pool size minus one: in a pool of two, one free
+connection is enough. The numbers are constants, not settings. No cgroup file, or a limit of `max`, means no memory check. A
+worker with nothing running still claims one job when only memory is short, so the queue cannot
+freeze while something else holds the memory. `GET /admin/deployment` shows the numbers as `headroom`.
+
 **What a reasoning cap costs.** Thinking is where the time goes: on a dense 1,310-character passage
 the model spends 33,000 reasoning tokens and 1,500 on the answer. Of the ways to ask for less, this
 endpoint honours `reasoning_effort`, whose low setting halves the thinking (15.5k and 16.5k

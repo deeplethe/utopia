@@ -694,13 +694,89 @@ async fn persist_with_retry(
 /// 的任务，所以 `worker_concurrency` 管的是其余一切，同时在跑的最多再多两个
 pub const NO_CHAT_LANE: usize = 2;
 
+/// 容器的内存，按编排器的口径：工作集对着它会被杀的上限
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryUse {
+    pub working_set_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Headroom {
+    pub max_connections: u32,
+    pub free_connections: u32,
+    pub memory: Option<MemoryUse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    Connections { free: u32 },
+    Memory(MemoryUse),
+}
+
+/// 少于这么多空闲连接就不再认领：留给 API 与已在跑的任务
+const MIN_FREE_CONNECTIONS: u32 = 2;
+/// 暂停之后，空闲连接回到这么多才恢复：比暂停的线高一格，读数在线上来回时不会一停一起
+const RESUME_FREE_CONNECTIONS: u32 = 3;
+/// 工作集超过上限的这个百分比就不再认领
+const MAX_MEMORY_PERCENT: u128 = 85;
+/// 暂停之后，工作集降到上限的这个百分比以下才恢复
+const RESUME_MEMORY_PERCENT: u128 = 80;
+
+/// worker 还能不能再认领一个任务。`paused` 时用恢复的那两条线（更严），不然用暂停的线。
+/// 监听通知的那个连接一直占着池子里的一个，所以要求的空闲数最多是池子大小减一：
+/// 两个连接的池子里有一个空闲就够，不然永远认领不了。不知道内存上限（`None`）就不设内存这一道闸
+pub fn may_claim(paused: bool, headroom: Headroom) -> Result<(), PauseReason> {
+    let (free_needed, memory_percent) = match paused {
+        false => (MIN_FREE_CONNECTIONS, MAX_MEMORY_PERCENT),
+        true => (RESUME_FREE_CONNECTIONS, RESUME_MEMORY_PERCENT),
+    };
+    if headroom.free_connections < free_needed.min(headroom.max_connections.saturating_sub(1)) {
+        return Err(PauseReason::Connections {
+            free: headroom.free_connections,
+        });
+    }
+    match headroom.memory {
+        Some(memory)
+            if memory.limit_bytes > 0
+                && u128::from(memory.working_set_bytes) * 100
+                    > u128::from(memory.limit_bytes) * memory_percent =>
+        {
+            Err(PauseReason::Memory(memory))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 内存紧张时，手上一个任务都没有的 worker 照样认领一个：内存被别处占着，等下去永远等不到，队列就冻住了
+fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<PauseReason> {
+    match shortage {
+        Some(PauseReason::Memory(_)) if jobs_running == 0 => None,
+        other => other,
+    }
+}
+
+/// 池子还能再给出的连接：空闲的，加上还没开出来的
+pub fn free_connections(pool: &PgPool) -> u32 {
+    pool.options()
+        .get_max_connections()
+        .saturating_sub(pool.size())
+        .saturating_add(pool.num_idle() as u32)
+}
+
 /// worker 调度循环：运行中任务数低于目标并发就继续认领（有活立即续派），
 /// 空闲时等入队通知、2s 轮询兜底（#517）；每个任务在独立 tokio task 中执行，长抽取不再阻塞同步。
 /// 常规名额满了，还有 [`NO_CHAT_LANE`] 个名额只认领不调对话模型的任务。
+/// 每次认领之前 [`may_claim`] 看空闲连接与内存：任一不足就暂停，常规名额与保留通道一视同仁；`memory_use` 由调用方注入（读 cgroup 的是服务端）。
 /// `concurrency` 每轮热读——系统设置里改并发数即时生效。
 /// 任务分发逻辑由调用方以 handler 注入（store 不依赖上层 crate）。
-pub async fn run_worker<F, Fut>(pool: PgPool, concurrency: Arc<AtomicUsize>, handler: F)
-where
+pub async fn run_worker<M, F, Fut>(
+    pool: PgPool,
+    concurrency: Arc<AtomicUsize>,
+    memory_use: M,
+    handler: F,
+) where
+    M: Fn() -> Option<MemoryUse> + Send + 'static,
     F: Fn(Job) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
 {
@@ -729,9 +805,38 @@ where
         "jobs worker 已启动"
     );
     let mut listener = listen_for_jobs(&pool).await;
+    let mut paused = false;
     loop {
         if pool.is_closed() {
             return;
+        }
+        let shortage = may_claim(
+            paused,
+            Headroom {
+                max_connections: pool.options().get_max_connections(),
+                free_connections: free_connections(&pool),
+                memory: memory_use(),
+            },
+        )
+        .err();
+        // 一次暂停只在开头与结尾各记一行，不是每跳过一次认领就记
+        match (paused, shortage) {
+            (false, Some(PauseReason::Connections { free })) => {
+                tracing::warn!(free, "任务认领暂停：空闲数据库连接太少")
+            }
+            (false, Some(PauseReason::Memory(memory))) => tracing::warn!(
+                working_set_bytes = memory.working_set_bytes,
+                limit_bytes = memory.limit_bytes,
+                "任务认领暂停：内存接近上限（手上没有任务时仍会认领一个）"
+            ),
+            (true, None) => tracing::info!("任务认领恢复"),
+            _ => {}
+        }
+        paused = shortage.is_some();
+        let jobs_running = running.load(Ordering::Relaxed) + in_lane.load(Ordering::Relaxed);
+        if pause_for(shortage, jobs_running).is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
         }
         let cap = concurrency.load(Ordering::Relaxed).max(1);
         // 常规名额满了就只往保留通道里认领，通道也满了才歇
@@ -796,6 +901,10 @@ mod writeback_tests;
 #[cfg(test)]
 #[path = "jobs_claim_tests.rs"]
 mod claim_tests;
+
+#[cfg(test)]
+#[path = "jobs_headroom_tests.rs"]
+mod headroom_tests;
 
 #[cfg(test)]
 mod tests {
