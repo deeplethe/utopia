@@ -144,6 +144,8 @@ async fn main() -> anyhow::Result<()> {
         let queue_snapshot = telemetry::QueueSnapshot::default();
         telemetry::observe_queue_size(&telemetry.meter(), &queue_snapshot);
         telemetry::observe_oldest_wait(&telemetry.meter(), &queue_snapshot, chrono::Utc::now);
+        let model_calls = telemetry::ModelCallMetrics::new(&telemetry.meter());
+        utopia_llm::set_call_hook(move |call| telemetry::record_model_call(&model_calls, call));
         let queue_pool = pool.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
