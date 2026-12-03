@@ -151,7 +151,7 @@ async fn delivery_rollback_late_arrivals_recovery_and_cost() -> anyhow::Result<(
                 sent.send(job.id)?;
                 Ok(())
             }
-        }));
+        },|_,_,_|{}));
         let result=tokio::time::timeout(Duration::from_secs(10),received.recv()).await;
         let acknowledged=if matches!(result,Ok(Some(x)) if x==recovery) {
             tokio::time::timeout(Duration::from_secs(5),async {

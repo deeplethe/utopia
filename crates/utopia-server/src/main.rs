@@ -225,6 +225,9 @@ async fn main() -> anyhow::Result<()> {
 
     // 任务分发：新任务类型在这里注册
     let worker_state = state.clone();
+    let job_metrics = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
     tokio::spawn(utopia_store::jobs::run_worker(
         pool,
         state.worker_concurrency.clone(),
@@ -247,6 +250,18 @@ async fn main() -> anyhow::Result<()> {
                     alerting::observe_job_failure(&st, &job, e).await;
                 }
                 result
+            }
+        },
+        move |job, outcome, duration| {
+            if let Some(metrics) = &job_metrics {
+                telemetry::record_job_outcome(
+                    metrics,
+                    &telemetry::JobOutcome {
+                        kind: &job.kind,
+                        outcome,
+                        duration,
+                    },
+                );
             }
         },
     ));

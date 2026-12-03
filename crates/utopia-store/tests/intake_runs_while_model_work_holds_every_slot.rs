@@ -38,6 +38,7 @@ async fn intake_runs_while_model_work_holds_every_slot() -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let queue = |kind: &'static str| {
         // 放在一百年前，排在同优先级里库里别的一切前面

@@ -541,6 +541,13 @@ enum JobOutcome {
 }
 
 impl JobOutcome {
+    fn of(job: &Job, result: &anyhow::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(err) => Self::failed(job, err),
+        }
+    }
+
     fn failed(job: &Job, err: &anyhow::Error) -> Self {
         let terminal = utopia_core::is_terminal(err);
         // Terminal 优先；结果写回重试沿用同一分类和完整错误原文。
@@ -557,13 +564,13 @@ impl JobOutcome {
     }
 }
 
-/// true = 本次写入；false = 已结束或领取失效。两者都结束这次写回。
+/// Some(标签) = 本次写入的结果（"ok"、"retry"、"failed"）；None = 已结束或领取失效，什么也没写。两者都结束这次写回。
 async fn persist_outcome(
     pool: &PgPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) -> AppResult<bool> {
+) -> AppResult<Option<&'static str>> {
     let JobOutcome::Failed {
         error,
         backoff_secs,
@@ -579,7 +586,7 @@ async fn persist_outcome(
         .bind(job.locked_at)
         .execute(pool)
         .await?;
-        return Ok(res.rows_affected() > 0);
+        return Ok((res.rows_affected() > 0).then_some("ok"));
     };
 
     if let Some(secs) = deferred_secs {
@@ -607,15 +614,15 @@ async fn persist_outcome(
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
-            return Ok(true);
+            return Ok(Some("retry"));
         }
         // 0 行也可能是旧领取；普通失败分支保留相同保护，不能覆盖新执行。
     }
 
-    let status = if backoff_secs.is_some() {
-        "queued"
+    let (status, label) = if backoff_secs.is_some() {
+        ("queued", "retry")
     } else {
-        "failed"
+        ("failed", "failed")
     };
     let res = sqlx::query(
         "UPDATE jobs SET status = $3, last_error = $4,
@@ -632,7 +639,7 @@ async fn persist_outcome(
     .bind(completed_at)
     .execute(pool)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok((res.rows_affected() > 0).then_some(label))
 }
 
 /// 集成测试的单次写回入口；worker 保存结果后由 persist_with_retry 写回。
@@ -647,7 +654,7 @@ async fn persist_with_retry(
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) {
+) -> Option<&'static str> {
     let mut delay = Duration::from_secs(1);
     loop {
         if pool.is_closed() {
@@ -655,25 +662,25 @@ async fn persist_with_retry(
                 job_id = job.id,
                 "数据库连接池已关闭，未确认的任务留待启动回收"
             );
-            return;
+            return None;
         }
         let result = tokio::select! {
             _ = pool.close_event() => {
                 tracing::warn!(job_id = job.id, "数据库连接池已关闭，未确认的任务留待启动回收");
-                return;
+                return None;
             }
             result = persist_outcome(pool, job, outcome, completed_at) => result,
         };
         match result {
-            Ok(updated) => {
-                if !updated {
+            Ok(written) => {
+                if written.is_none() {
                     tracing::debug!(
                         job_id = job.id,
                         claimed_at = %job.locked_at,
                         "任务已结束或领取已失效，停止写回旧结果"
                     );
                 }
-                return;
+                return written;
             }
             Err(e) => {
                 tracing::error!(job_id = job.id, error = %e, retry_in_secs = delay.as_secs(), "任务状态写回失败，将重试同一结果");
@@ -770,15 +777,19 @@ pub fn free_connections(pool: &PgPool) -> u32 {
 /// 每次认领之前 [`may_claim`] 看空闲连接与内存：任一不足就暂停，常规名额与保留通道一视同仁；`memory_use` 由调用方注入（读 cgroup 的是服务端）。
 /// `concurrency` 每轮热读——系统设置里改并发数即时生效。
 /// 任务分发逻辑由调用方以 handler 注入（store 不依赖上层 crate）。
-pub async fn run_worker<M, F, Fut>(
+/// `on_outcome` 拿到每个任务实际写回的结果标签（"ok"、"retry"、"failed"，以写回数据库的为准，
+/// 处理器 panic 也算在内）和处理器跑了多久；领取失效或任务已结束、什么都没写时不调用。
+pub async fn run_worker<M, F, Fut, O>(
     pool: PgPool,
     concurrency: Arc<AtomicUsize>,
     memory_use: M,
     handler: F,
+    on_outcome: O,
 ) where
     M: Fn() -> Option<MemoryUse> + Send + 'static,
     F: Fn(Job) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    O: Fn(&Job, &'static str, Duration) + Clone + Send + Sync + 'static,
 {
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
@@ -852,6 +863,7 @@ pub async fn run_worker<M, F, Fut>(
                 running.fetch_add(1, Ordering::Relaxed);
                 let pool = pool.clone();
                 let handler = handler.clone();
+                let on_outcome = on_outcome.clone();
                 tokio::spawn(async move {
                     // **处理器 panic 也要收尸。** 直接 `handler(job).await` 的话，
                     // panic 会把这个 spawn 出来的 future 一起掀掉：`mark_failed`
@@ -863,6 +875,7 @@ pub async fn run_worker<M, F, Fut>(
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
+                    let dispatch_started = std::time::Instant::now();
                     let result = match inner.await {
                         Ok(r) => r,
                         Err(join) => {
@@ -870,14 +883,16 @@ pub async fn run_worker<M, F, Fut>(
                         }
                     };
                     let completed_at = Utc::now();
-                    let outcome = match result {
-                        Ok(()) => JobOutcome::Done,
-                        Err(e) => {
-                            tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
-                            JobOutcome::failed(&job, &e)
-                        }
-                    };
-                    persist_with_retry(&pool, &job, &outcome, completed_at).await;
+                    if let Err(e) = &result {
+                        tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
+                    }
+                    let outcome = JobOutcome::of(&job, &result);
+                    let elapsed = dispatch_started.elapsed();
+                    if let Some(label) =
+                        persist_with_retry(&pool, &job, &outcome, completed_at).await
+                    {
+                        on_outcome(&job, label, elapsed);
+                    }
                     running.fetch_sub(1, Ordering::Relaxed);
                 });
             }

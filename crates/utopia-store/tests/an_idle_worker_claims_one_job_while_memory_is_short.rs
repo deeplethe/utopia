@@ -59,6 +59,7 @@ async fn an_idle_worker_claims_one_job_while_memory_is_short() -> anyhow::Result
                 Ok(())
             }
         },
+        |_, _, _| {},
     ));
     let result = async {
         queue(&pool, &mark, "process_document").await?;
