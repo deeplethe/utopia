@@ -1,5 +1,7 @@
 //! 个人令牌读图（0014 决定 7）：搜实体、实体详情、认知历史、事实证据、图总览、邻域、本体、
-//! 某类的实例、文档的抽取结果、整库导出和分块检索这些读路由收任何一枚活着的令牌。角色照旧是上限，`kb_ids` 排除了的库答 404；改实体仍只认会话。
+//! 某类的实例、文档的抽取结果和分块检索这些读路由收任何一枚活着的令牌。角色照旧是上限，`kb_ids` 排除了的库答 404；改实体仍只认会话。
+//! 导出不在其中（0014 修订 2026-11-30）：它要 Admin 起步——
+//! 有效角色不够就 403，`kb_ids` 排除了的库仍是 404。
 use crate::state::AppState;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -11,6 +13,7 @@ use uuid::Uuid;
 struct Fixture {
     pool: sqlx::PgPool,
     app: axum::Router,
+    state: AppState,
     org: Uuid,
     kb: Uuid,
     /// 令牌够不着的另一个库
@@ -65,10 +68,11 @@ impl Fixture {
             &dir.path().join("search"),
         )?);
         let state = AppState::new(pool.clone(), &cfg, search.clone(), "test-only".into());
-        let app = super::router(state, &cfg);
+        let app = super::router(state.clone(), &cfg);
         Ok(Some(Self {
             pool,
             app,
+            state,
             org,
             kb,
             other_kb,
@@ -89,7 +93,25 @@ impl Fixture {
             .1
     }
 
-    fn read_paths(&self) -> [(Method, String); 11] {
+    /// 会话 JWT：与登录路由同一签名入口，Bearer 呈现
+    async fn session(&self, user: Uuid) -> String {
+        crate::auth::issue_session(&self.state, user)
+            .expect("issuing a session")
+            .0
+    }
+
+    /// 把某人在某库的矩阵角色换成另一档
+    async fn set_role(&self, user: Uuid, kb: Uuid, role: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE kb_members SET role = $1 WHERE kb_id = $2 AND user_id = $3")
+            .bind(role)
+            .bind(kb)
+            .bind(user)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    fn read_paths(&self) -> [(Method, String); 10] {
         let (kb, person, entity, fact, doc) =
             (self.kb, self.person, self.entity, self.fact, self.doc);
         [
@@ -108,7 +130,6 @@ impl Fixture {
                 format!("/kbs/{kb}/ontology/entity-types/{person}/entities"),
             ),
             (Method::GET, format!("/documents/{doc}/extractions")),
-            (Method::GET, format!("/kbs/{kb}/export?format=turtle")),
             (Method::POST, format!("/kbs/{kb}/search")),
         ]
     }
@@ -202,6 +223,9 @@ async fn an_export_by_token_is_audited_under_its_owner_with_the_token_id() -> an
         return Ok(());
     };
     let result = async {
+        // 导出要 Admin 起步（0014 修订 2026-11-30），viewer 的令牌够不着；
+        // 这个测试要审计行，先把矩阵角色提到 admin——令牌的角色上限跟着人走
+        f.set_role(f.reader, f.kb, "admin").await?;
         let token = f.read_token(f.kb).await;
         let token_id = utopia_store::tokens::authenticate(&f.pool, &token)
             .await?
@@ -446,6 +470,58 @@ async fn an_exact_name_search_by_a_read_token_returns_only_that_entity() -> anyh
             "with exact only Zhang San is found: {}",
             answers[1]
         );
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 导出要 Admin 起步（0014 修订 2026-11-30）：viewer 的会话和读令牌都 403，
+/// 没导出成就不写 `kb.exported` 审计行
+#[tokio::test]
+async fn an_export_by_a_viewer_session_or_read_token_gets_403_and_no_audit_row(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let path = format!("/kbs/{}/export?format=turtle", f.kb);
+        let session = f.session(f.reader).await;
+        let status = f.send(Method::GET, &path, &session).await?;
+        anyhow::ensure!(status == StatusCode::FORBIDDEN, "{path}: {status}");
+        let token = f.read_token(f.kb).await;
+        let status = f.send(Method::GET, &path, &token).await?;
+        anyhow::ensure!(status == StatusCode::FORBIDDEN, "{path}: {status}");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE kb_id = $1 AND action = 'kb.exported'",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        anyhow::ensure!(rows == 0, "{rows} audit rows for a refused export");
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 令牌只收窄不扩权：人是库 admin 时，会话和读令牌都能导出
+#[tokio::test]
+async fn an_admin_session_exports_and_an_admins_read_token_still_does() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        f.set_role(f.reader, f.kb, "admin").await?;
+        let path = format!("/kbs/{}/export?format=turtle", f.kb);
+        let session = f.session(f.reader).await;
+        let status = f.send(Method::GET, &path, &session).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{path}: {status}");
+        let token = f.read_token(f.kb).await;
+        let status = f.send(Method::GET, &path, &token).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{path}: {status}");
         Ok(())
     }
     .await;

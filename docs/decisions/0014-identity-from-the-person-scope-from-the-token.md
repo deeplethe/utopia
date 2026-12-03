@@ -165,6 +165,12 @@ push documents in.
   kinds stay session-only and are refused with `token_source_kind`, since changing a `url`
   source's address from a leaked token would point the server at any address. The audit rows
   carry `detail.token_id`.
+- 2026-11-30: the base's export moved from Viewer to Admin minimum. Decision 7's "a read token
+  may export the whole base" stood while every reader could page the same facts out piece by piece,
+  but the export is one request that hands over the whole ledger at once; the exit is now closed to
+  readers and left to base admins. Tokens still narrow, never widen: the effective role stays the
+  person's role ∩ the token's scope, so an admin's read token still exports and a viewer's token
+  answers 403.
 
 ## Open questions
 

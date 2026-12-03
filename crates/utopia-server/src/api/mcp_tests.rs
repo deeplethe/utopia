@@ -21,6 +21,7 @@ struct Fixture {
     document: Uuid,
     chunk: Uuid,
     token: String,
+    user: Uuid,
     dir: std::path::PathBuf,
 }
 
@@ -58,6 +59,7 @@ impl Fixture {
             document: Uuid::now_v7(),
             chunk: Uuid::now_v7(),
             token: String::new(),
+            user: Uuid::now_v7(),
             dir,
         };
         let (user, ty, relation, attr, rule, business, chunk2) = (
@@ -145,6 +147,7 @@ impl Fixture {
         ))
         .execute(&pool)
         .await?;
+        f.user = user;
         f.token = utopia_store::tokens::issue(&pool, user, "MCP test", "read", Some(&[f.kb]), None)
             .await?
             .1;
@@ -201,6 +204,17 @@ impl Fixture {
             .0;
         assert!(response.get("error").is_none(), "{response}");
         Ok(response["result"].clone())
+    }
+
+    /// 导出收窄到 Admin（0014 修订 2026-11-30）之后，测导出内容与审计契约的用例
+    /// 在发请求前把种子角色提到 admin——它们关心的是导出的正确性，不是门槛本身
+    async fn as_admin(&self) -> anyhow::Result<()> {
+        sqlx::query("UPDATE kb_members SET role = 'admin' WHERE kb_id = $1 AND user_id = $2")
+            .bind(self.kb)
+            .bind(self.user)
+            .execute(&self.state.pool)
+            .await?;
+        Ok(())
     }
 
     async fn clean(self) -> anyhow::Result<()> {
@@ -272,6 +286,7 @@ async fn record_axis_subseconds_survive_authenticated_rdf_export() -> anyhow::Re
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
+    f.as_admin().await?;
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         let generated: chrono::DateTime<chrono::Utc> = "2026-03-01T00:00:00.100001Z".parse()?;
         let invalidated: chrono::DateTime<chrono::Utc> = "2026-03-01T00:00:00.100002Z".parse()?;
@@ -384,6 +399,7 @@ async fn contest_state_survives_authenticated_rdf_export() -> anyhow::Result<()>
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
+    f.as_admin().await?;
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         let (conflict, settled, violation, retired, cycle) = (
             Uuid::now_v7(),
@@ -659,6 +675,7 @@ async fn an_unresolvable_criterion_fails_the_export_closed() -> anyhow::Result<(
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
+    f.as_admin().await?;
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         // detail.predicate_id 指着一个不存在的谓词：open 行的判据解不出来，
         // contest_integrity 要在第一个字节之前拦下
@@ -719,6 +736,7 @@ async fn concurrent_exports_on_a_minimum_pool_still_record_their_audits() -> any
         .connect(&url)
         .await?;
     let f = Fixture::with_pool(pool).await?;
+    f.as_admin().await?;
 
     let auth = utopia_store::tokens::authenticate(&f.state.pool, &f.token).await?;
     let jwt = crate::auth::issue_token(&f.state, auth.user_id)?;
@@ -1856,6 +1874,7 @@ async fn declared_property_links_survive_authenticated_rdf_export() -> anyhow::R
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
+    f.as_admin().await?;
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         const IMPORTED: &str = "https://example.test/worksFor";
         let root = create_relation_with_iri(
@@ -3280,6 +3299,7 @@ async fn rdf_export_preserves_unbound_literal_objects() -> anyhow::Result<()> {
     let Some(f) = Fixture::new().await? else {
         return Ok(());
     };
+    f.as_admin().await?;
     async fn check(f: &Fixture) -> anyhow::Result<()> {
         let value = json!({"value": "待复检"});
         let (statement, _) = utopia_store::graph::insert_open_statement(
