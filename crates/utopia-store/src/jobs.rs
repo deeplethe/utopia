@@ -187,6 +187,45 @@ pub async fn enqueue_with_max_attempts_tx(
     Ok(id)
 }
 
+/// 排一份 `extract_document`，返回排着的那份的 id。同一篇文档、同一个提议人已经有一份没动过的
+/// 排着，就并进那一份：`DO UPDATE` 锁住它直到提交，worker 认领时跳过它；它已被认领走，
+/// 唯一索引里就没有它，照常另排一份。唯一索引 `jobs_one_queued_extraction_per_proposal`
+/// 挡着，两处同时排也不会各插一份。
+pub async fn enqueue_extraction(pool: &PgPool, payload: serde_json::Value) -> AppResult<i64> {
+    let mut tx = pool.begin().await?;
+    let id = enqueue_extraction_tx(&mut tx, payload).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn enqueue_extraction_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payload: serde_json::Value,
+) -> AppResult<i64> {
+    Ok(enqueue_extractions_tx(tx, &[payload]).await?[0])
+}
+
+/// 同 [`enqueue_extraction_tx`]，一次排多篇；`payloads` 里不能有两份撞同一行
+pub async fn enqueue_extractions_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payloads: &[serde_json::Value],
+) -> AppResult<Vec<i64>> {
+    let ids = sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload)
+         SELECT 'extract_document', p FROM unnest($1::jsonb[]) AS t(p)
+         ON CONFLICT ((payload->>'document_id'), (coalesce(payload->>'proposed_by', '')),
+                      (coalesce(payload->>'proposed_token', '')))
+            WHERE kind = 'extract_document' AND status = 'queued' AND attempts = 0
+         DO UPDATE SET payload = jobs.payload
+         RETURNING id",
+    )
+    .bind(payloads)
+    .fetch_all(&mut **tx)
+    .await?;
+    notify_worker_tx(tx).await?;
+    Ok(ids)
+}
+
 /// 同 [`enqueue_with_max_attempts_tx`]，但 `after` 之后才到期。从插入这一刻
 /// （`clock_timestamp()`）算起：`now()` 是事务开始的时刻，事务长了，提交时延迟已经用掉
 pub async fn enqueue_with_max_attempts_after_tx(
@@ -302,6 +341,18 @@ const KB_SCOPE: &str = "(
             SELECT 1 FROM sources s
              WHERE s.id::text = j.payload->>'source_id' AND s.kb_id = $KB)))";
 
+/// 失败的抽取排回去会撞 `jobs_one_queued_extraction_per_proposal`：同一篇文档、同一个提议人
+/// 已经排着一份没动过的，或者还有更早失败、同样在 `since` 之内的一份会先排回去。
+/// 这样的不动，留在 failed——排着的那份读的是同样的块，留着也不丢活
+const EXTRACTION_ALREADY_COVERED: &str = "j.kind = 'extract_document' AND EXISTS (
+       SELECT 1 FROM jobs o
+        WHERE o.kind = 'extract_document'
+          AND o.payload->>'document_id' = j.payload->>'document_id'
+          AND coalesce(o.payload->>'proposed_by', '') = coalesce(j.payload->>'proposed_by', '')
+          AND coalesce(o.payload->>'proposed_token', '') = coalesce(j.payload->>'proposed_token', '')
+          AND ((o.status = 'queued' AND o.attempts = 0) OR (o.status = 'failed' AND o.id < j.id
+                AND ($2::timestamptz IS NULL OR o.updated_at >= $2))))";
+
 /// 把范围内的 failed 任务放回队列：`attempts` 归零、立即到期。
 ///
 /// RSS hydration is excluded: its source admission policy owns retries.
@@ -315,15 +366,30 @@ pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
             AND ($1::text IS NULL OR j.kind = $1)
             AND ($2::timestamptz IS NULL OR j.updated_at >= $2)
-            AND ($3::uuid IS NULL OR {})",
-        KB_SCOPE.replace("$KB", "$3")
+            AND ($3::uuid IS NULL OR {})
+            AND NOT ({})",
+        KB_SCOPE.replace("$KB", "$3"),
+        EXTRACTION_ALREADY_COVERED
     );
-    let res = sqlx::query(&sql)
-        .bind(scope.kind)
-        .bind(scope.failed_since)
-        .bind(scope.kb_id)
-        .execute(&mut *tx)
-        .await?;
+    // 这条 UPDATE 取了快照之后一次推送排了同一份抽取，排回去的那份就撞上唯一索引。
+    // 重来一遍：新快照看得见它，那份留在 failed
+    let res = loop {
+        match sqlx::query(&sql)
+            .bind(scope.kind)
+            .bind(scope.failed_since)
+            .bind(scope.kb_id)
+            .execute(&mut *tx)
+            .await
+        {
+            Err(e)
+                if e.as_database_error().and_then(|d| d.constraint())
+                    == Some("jobs_one_queued_extraction_per_proposal") =>
+            {
+                tx = pool.begin().await?
+            }
+            res => break res?,
+        }
+    };
     let count = res.rows_affected();
     if count > 0 {
         notify_worker_tx(&mut tx).await?;
@@ -519,6 +585,8 @@ async fn persist_outcome(
     if let Some(secs) = deferred_secs {
         // Deferred 退回认领消耗的次数；等待窗口耗尽后才走普通失败预算。
         // 等待窗口和下次运行时刻固定在 handler 完成时，不随写回重试滑动。
+        // attempts 退回 0 的 extract_document 会撞 `jobs_one_queued_extraction_per_proposal`
+        // 要是同一份已有排着的；抽取不会 Deferred，哪天会了，这里得先挡
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),

@@ -253,3 +253,186 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
         .await;
     run
 }
+
+/// #1514：排着一份没动过的抽取时，同一篇文档、同一个提议人失败的抽取不再排回去，
+/// 一起失败的重复也只回来一份；否则唯一索引撞上，整批重排回滚
+#[tokio::test]
+async fn failed_extractions_requeue_one_per_proposal() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let by = |user: Uuid| serde_json::json!({ "document_id": f.doc1, "proposed_by": user });
+    let m = Duration::minutes(1);
+
+    let run = async {
+        jobs::enqueue_extraction(&pool, by(alice)).await?;
+        let waits = job(&pool, "extract_document", by(alice), "failed", m).await?;
+        let first = job(&pool, "extract_document", by(bob), "failed", m).await?;
+        let repeat = job(&pool, "extract_document", by(bob), "failed", m).await?;
+
+        let n = jobs::requeue_failed(
+            &pool,
+            RequeueScope {
+                kb_id: Some(f.kb1),
+                kind: Some("extract_document"),
+                failed_since: None,
+            },
+        )
+        .await?;
+        assert_eq!(n, 1);
+        assert_eq!(
+            (
+                state(&pool, waits).await?.0,
+                state(&pool, first).await?,
+                state(&pool, repeat).await?.0
+            ),
+            ("failed".into(), ("queued".into(), 0), "failed".into())
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    let _ = sqlx::query(
+        "DELETE FROM jobs WHERE kind = 'extract_document' AND payload->>'document_id' = $1",
+    )
+    .bind(f.doc1.to_string())
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await;
+    run
+}
+
+/// #1514：older failed twin outside `failed_since` is not requeued, so it must not hold back the
+/// newer one that is.
+#[tokio::test]
+async fn a_failed_extraction_requeues_when_its_older_twin_is_outside_the_since_window(
+) -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let payload = serde_json::json!({ "document_id": f.doc1 });
+
+    let run = async {
+        let older = job(
+            &pool,
+            "extract_document",
+            payload.clone(),
+            "failed",
+            Duration::hours(2),
+        )
+        .await?;
+        let newer = job(
+            &pool,
+            "extract_document",
+            payload,
+            "failed",
+            Duration::minutes(1),
+        )
+        .await?;
+
+        let n = jobs::requeue_failed(
+            &pool,
+            RequeueScope {
+                kb_id: Some(f.kb1),
+                kind: Some("extract_document"),
+                failed_since: Some(Utc::now() - Duration::hours(1)),
+            },
+        )
+        .await?;
+        assert_eq!(n, 1);
+        assert_eq!(
+            (state(&pool, older).await?.0, state(&pool, newer).await?),
+            ("failed".into(), ("queued".into(), 0))
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    let _ = sqlx::query(
+        "DELETE FROM jobs WHERE kind = 'extract_document' AND payload->>'document_id' = $1",
+    )
+    .bind(f.doc1.to_string())
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await;
+    run
+}
+
+/// #1514: a push that queues the same extraction while the requeue waits on it leaves that failed
+/// extraction failed; the requeue does not roll back on the unique index.
+#[tokio::test]
+async fn a_push_racing_the_requeue_leaves_its_failed_twin_failed() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let payload = serde_json::json!({ "document_id": f.doc1 });
+
+    let run = async {
+        let failed = job(
+            &pool,
+            "extract_document",
+            payload.clone(),
+            "failed",
+            Duration::minutes(1),
+        )
+        .await?;
+        let mut push = pool.begin().await?;
+        let pusher: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *push)
+            .await?;
+        jobs::enqueue_extraction_tx(&mut push, payload).await?;
+        let requeue = tokio::spawn({
+            let (pool, kb) = (pool.clone(), f.kb1);
+            async move {
+                jobs::requeue_failed(
+                    &pool,
+                    RequeueScope {
+                        kb_id: Some(kb),
+                        kind: Some("extract_document"),
+                        failed_since: None,
+                    },
+                )
+                .await
+            }
+        });
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pusher)
+        .fetch_one(&pool)
+        .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        push.commit().await?;
+        let n = requeue.await??;
+        assert_eq!((n, state(&pool, failed).await?.0), (0, "failed".into()));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    let _ = sqlx::query(
+        "DELETE FROM jobs WHERE kind = 'extract_document' AND payload->>'document_id' = $1",
+    )
+    .bind(f.doc1.to_string())
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await;
+    run
+}
