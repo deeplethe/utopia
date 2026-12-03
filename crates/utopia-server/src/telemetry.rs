@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use opentelemetry::metrics::{Meter, MeterProvider, ObservableGauge};
+use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider, ObservableGauge};
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::KeyValue;
 use opentelemetry_otlp::{MetricExporter, SpanExporter};
@@ -59,6 +59,54 @@ pub fn observe_oldest_wait(
             }
         })
         .build()
+}
+
+const CALL_DURATION_SECONDS_BOUNDARIES: [f64; 11] = [
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
+];
+
+#[derive(Clone)]
+pub struct ModelCallMetrics {
+    duration: Histogram<f64>,
+    tokens: Counter<u64>,
+}
+
+impl ModelCallMetrics {
+    pub fn new(meter: &Meter) -> Self {
+        Self {
+            duration: meter
+                .f64_histogram("utopia.llm.call.duration")
+                .with_unit("s")
+                .with_boundaries(CALL_DURATION_SECONDS_BOUNDARIES.to_vec())
+                .build(),
+            tokens: meter
+                .u64_counter("utopia.llm.tokens")
+                .with_unit("{token}")
+                .build(),
+        }
+    }
+}
+
+pub fn record_model_call(metrics: &ModelCallMetrics, call: &utopia_llm::CallRecord) {
+    let attributes = [
+        KeyValue::new("model", call.model.clone()),
+        KeyValue::new("task", call.task),
+        KeyValue::new("outcome", call.outcome),
+    ];
+    metrics
+        .duration
+        .record(call.duration.as_secs_f64(), &attributes);
+    let Some(usage) = call.usage else {
+        return;
+    };
+    for (kind, count) in [
+        ("input", usage.prompt_tokens),
+        ("output", usage.completion_tokens),
+    ] {
+        let mut labelled = attributes.to_vec();
+        labelled.push(KeyValue::new("kind", kind));
+        metrics.tokens.add(count, &labelled);
+    }
 }
 
 pub fn otlp_endpoint(env: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -179,7 +227,7 @@ fn queue_attributes(row: &QueueDepthRow) -> [KeyValue; 3] {
 mod tests {
     use super::{
         exports_traces, grpc_requested, observe_oldest_wait, observe_queue_size, otel_filter,
-        otlp_endpoint, QueueSnapshot,
+        otlp_endpoint, record_model_call, ModelCallMetrics, QueueSnapshot,
     };
     use chrono::{Duration, Utc};
     use opentelemetry::metrics::MeterProvider;
@@ -453,5 +501,87 @@ mod tests {
             .execute(&pool)
             .await;
         run
+    }
+
+    #[test]
+    fn a_model_call_exports_its_duration_and_input_and_output_tokens() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let metrics = ModelCallMetrics::new(&provider.meter("utopia"));
+
+        record_model_call(
+            &metrics,
+            &utopia_llm::CallRecord {
+                model: "gpt-x".to_string(),
+                task: "chat",
+                duration: Duration::milliseconds(1500).to_std().unwrap(),
+                outcome: "ok",
+                usage: Some(utopia_llm::Usage {
+                    prompt_tokens: 120,
+                    completion_tokens: 30,
+                }),
+            },
+        );
+        provider.force_flush().unwrap();
+
+        let mut durations = Vec::new();
+        let mut bounds: Vec<f64> = Vec::new();
+        let mut tokens = BTreeSet::new();
+        for metric in exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
+            .flat_map(|resource| resource.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+        {
+            match metric.data() {
+                AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                    durations.extend(histogram.data_points().map(|point| {
+                        bounds = point.bounds().collect();
+                        (point_labels(point.attributes()), point.count(), point.sum())
+                    }))
+                }
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => tokens.extend(
+                    sum.data_points()
+                        .map(|point| (point_labels(point.attributes()), point.value())),
+                ),
+                _ => {}
+            }
+        }
+
+        let labelled = |kind: Option<&str>| {
+            let mut labels = vec![
+                ("model".to_string(), "gpt-x".to_string()),
+                ("outcome".to_string(), "ok".to_string()),
+                ("task".to_string(), "chat".to_string()),
+            ];
+            labels.extend(kind.map(|kind| ("kind".to_string(), kind.to_string())));
+            labels.sort();
+            labels
+        };
+        assert_eq!(durations, vec![(labelled(None), 1, 1.5)]);
+        assert_eq!(
+            bounds,
+            [0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0]
+        );
+        assert_eq!(
+            tokens,
+            BTreeSet::from([
+                (labelled(Some("input")), 120),
+                (labelled(Some("output")), 30)
+            ])
+        );
+    }
+
+    fn point_labels<'a>(
+        attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+    ) -> Vec<(String, String)> {
+        let mut labels: Vec<_> = attributes
+            .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+            .collect();
+        labels.sort();
+        labels
     }
 }
