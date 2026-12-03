@@ -59,6 +59,7 @@ import {
 import {
   Button,
   Chip,
+  DangerConfirm,
   Dialog,
   Disclosure,
   Field,
@@ -2439,6 +2440,9 @@ function MissesPanel({
   const [editDomains, setEditDomains] = useState<string[]>([]);
   // 任务18 块3：点「加入」时若已有同名条目，先弹确认而不是直接建——平台不会自动合并，
   // 误建的重复只能事后手工清。确认仍要建才走 adopt
+  const [dupWarn, setDupWarn] = useState<{ section: Section; key: string; keys: string[] } | null>(
+    null,
+  );
   const adoptOrWarn = (section: Section, key: string) => {
     const p = (proposals?.[section] ?? []).find((x) => x.key === key);
     if (!p) return;
@@ -2447,10 +2451,7 @@ function MissesPanel({
       adopt.mutate({ section, key });
       return;
     }
-    const keys = dups.map((d) => d.key).join("、");
-    if (window.confirm(S.ontology.dupConfirm(dups.length, keys))) {
-      adopt.mutate({ section, key });
-    }
+    setDupWarn({ section, key, keys: dups.map((d) => d.key) });
   };
   const actions = (section: Section, key: string, label: string) => (
     <>
@@ -2641,6 +2642,20 @@ function MissesPanel({
             )}
           </div>
         </div>
+      )}
+      {dupWarn && (
+        <DangerConfirm
+          title={S.ontology.dupBadge(dupWarn.keys.length)}
+          hint={S.ontology.dupConfirm(dupWarn.keys.length, dupWarn.keys.join("、"))}
+          confirmLabel={S.ontology.dupKeepNew}
+          cancelLabel={S.graph.editCancel}
+          busy={adopt.isPending}
+          onConfirm={() => {
+            adopt.mutate({ section: dupWarn.section, key: dupWarn.key });
+            setDupWarn(null);
+          }}
+          onCancel={() => setDupWarn(null)}
+        />
       )}
       {editing && (
         <AdoptEditDialog
