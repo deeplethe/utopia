@@ -105,7 +105,7 @@ pub async fn hybrid_scored(
     let documents = match &opts.filter {
         Some(filter) => Some(
             utopia_store::documents::ids_in_source(
-                &state.pool,
+                &state.interactive_pool,
                 kb_id,
                 filter.source_id,
                 filter.key_prefix.as_deref(),
@@ -192,7 +192,8 @@ async fn fused_hits(
             .collect();
     let ids: Vec<Uuid> = fused.iter().map(|(id, _)| *id).collect();
     let live =
-        utopia_store::documents::chunks_by_ids(&state.pool, kb_id, &ids, recall.as_of).await?;
+        utopia_store::documents::chunks_by_ids(&state.interactive_pool, kb_id, &ids, recall.as_of)
+            .await?;
     let mut fused: HashMap<Uuid, utopia_search::Fused> = fused.into_iter().collect();
     let hits = live
         .into_iter()
@@ -242,7 +243,8 @@ async fn vector_channel(
     let vector = match cache.as_deref().and_then(|c| c.get(query)).cloned() {
         Some(v) => v,
         None => {
-            let settings = utopia_store::settings::get(&state.pool, workspace_id).await?;
+            let settings =
+                utopia_store::settings::get(&state.interactive_pool, workspace_id).await?;
             let Some(client) = settings.as_ref().and_then(llm_util::embed_client) else {
                 return Ok(None);
             };
@@ -264,7 +266,7 @@ async fn vector_channel(
         }
     };
     let ids = utopia_store::documents::vector_search(
-        &state.pool,
+        &state.interactive_pool,
         kb_id,
         &vector,
         recall.per_channel as i64,
