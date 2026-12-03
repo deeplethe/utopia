@@ -1704,6 +1704,15 @@ export const api = {
   /** 失败任务回队列（#216）。库内一条、全局一条（管理员）；范围可按种类与失败时间收窄 */
   failedJobs: (kbId: string) =>
     request<{ failed: number }>(`/api/v1/kbs/${kbId}/jobs/failed`),
+  /** 这个库此刻还在跑/排着的任务 + 两侧对齐进度（任务18：本体页后台状态提示） */
+  activeJobs: (kbId: string) =>
+    request<{
+      active: { kind: string; status: string; locked_at: string | null }[];
+      bindings: {
+        kind_words: Record<string, number>;
+        phrases: Record<string, number>;
+      };
+    }>(`/api/v1/kbs/${kbId}/jobs/active`),
   requeueJobs: (
     kbId: string | null,
     body: { kind?: string; failed_since?: string } = {},
