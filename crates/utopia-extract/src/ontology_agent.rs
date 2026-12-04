@@ -133,7 +133,9 @@ instructions use another; keys stay snake_case ASCII. The definition is for the 
 sentences saying what the property asserts, what its subject and object are, and what it does NOT \
 cover.\n\
 - A property whose object is a value (a number, a date, text) is an attribute: value=true with a \
-datatype (number | date | text | bool) and no ranges. Otherwise value=false with domains and ranges \
+datatype (number | date | text | bool), no ranges, and domains listing the class keys of the subjects \
+it reads from, chosen from the Ontology classes above. An attribute MUST list at least one domain; \
+never leave its domains empty. Otherwise value=false with domains and ranges \
 as class keys, existing or proposed in this same answer.\n\
 - Keys are snake_case ASCII. Reuse an existing key only under existing, never as a proposal.\n\
 - If an existing property or class already holds a shape, list it under existing with the shape ids \
@@ -146,6 +148,8 @@ shape id in s or k. Do not add an entry only to say that a property serves a que
 Answer with one JSON object and nothing else:\n\
 {\"p\":[{\"kind\":\"property\",\"key\":\"...\",\"label\":\"...\",\"definition\":\"...\",\"value\":false,\
 \"datatype\":null,\"domains\":[\"class_key\"],\"ranges\":[\"class_key\"],\"s\":[ids],\"k\":[ids],\"q\":[ids]},\
+{\"kind\":\"property\",\"key\":\"...\",\"label\":\"...\",\"definition\":\"...\",\"value\":true,\
+\"datatype\":\"number\",\"domains\":[\"class_key\"],\"ranges\":[],\"s\":[ids],\"k\":[ids],\"q\":[ids]},\
 {\"kind\":\"class\",\"key\":\"...\",\"label\":\"...\",\"definition\":\"...\",\"parents\":[\"class_key\"],\
 \"s\":[],\"k\":[ids],\"q\":[ids]}],\"existing\":[{\"key\":\"existing_key\",\"dir\":\"forward\",\"s\":[ids],\"k\":[ids]}]}";
 
@@ -384,6 +388,12 @@ pub fn parse_proposal_response(
             reply.bad(format!("binds no shape: {key}"));
             continue;
         }
+        // 属性必须挂类：与采纳端 attr_needs_class 同一把尺，坏提案在生成端就拦下，
+        // 不等用户点采纳才发现
+        if value && domains.iter().all(|d| d.is_empty()) {
+            reply.bad(format!("attribute has no domain: {key}"));
+            continue;
+        }
         reply.proposals.push(Proposal {
             kind,
             key,
@@ -478,7 +488,7 @@ mod tests {
 
     #[test]
     fn a_proposal_that_binds_nothing_or_points_outside_the_batch_is_malformed() {
-        let raw = r#"{"p":[{"kind":"property","key":"orphan","label":"o","definition":"","s":[],"k":[],"q":[]},{"kind":"property","key":"far","label":"f","definition":"","s":[9],"k":[],"q":[]},{"kind":"property","key":"Bad Key","label":"b","definition":"","s":[0],"k":[],"q":[]},{"kind":"property","key":"ok","label":"ok","definition":"d","value":true,"datatype":"number","s":["s0"],"k":[],"q":["q1"]}]}"#;
+        let raw = r#"{"p":[{"kind":"property","key":"orphan","label":"o","definition":"","s":[],"k":[],"q":[]},{"kind":"property","key":"far","label":"f","definition":"","s":[9],"k":[],"q":[]},{"kind":"property","key":"Bad Key","label":"b","definition":"","s":[0],"k":[],"q":[]},{"kind":"property","key":"ok","label":"ok","definition":"d","value":true,"datatype":"number","domains":["organization"],"s":["s0"],"k":[],"q":["q1"]}]}"#;
         let r = parse_proposal_response(raw, &ids_of(&[0]), &ids_of(&[]), &ids_of(&[1])).unwrap();
         assert_eq!(r.malformed, 3);
         assert_eq!(r.proposals.len(), 1);
@@ -491,6 +501,18 @@ mod tests {
             "an id written as s0 still counts"
         );
         assert_eq!(r.proposals[0].questions, vec![1]);
+    }
+
+    #[test]
+    fn an_attribute_without_a_domain_is_malformed() {
+        // value=true 但 domains 为空的属性提案在生成端就拒收，
+        // 与采纳端的 attr_needs_class 同一把尺
+        let raw = r#"{"p":[{"kind":"property","key":"top_depth","label":"top depth","definition":"the top depth of a well section","value":true,"datatype":"number","domains":[],"s":[0],"k":[],"q":[]},{"kind":"property","key":"permeability","label":"permeability","definition":"how permeable the rock is","value":true,"datatype":"number","domains":["rock_material"],"s":[1],"k":[],"q":[]}]}"#;
+        let r = parse_proposal_response(raw, &ids_of(&[0, 1]), &ids_of(&[]), &ids_of(&[])).unwrap();
+        assert_eq!(r.malformed, 1, "the domain-less attribute is rejected");
+        assert_eq!(r.proposals.len(), 1);
+        assert_eq!(r.proposals[0].key, "permeability");
+        assert_eq!(r.proposals[0].domains, vec!["rock_material"]);
     }
 
     #[test]
