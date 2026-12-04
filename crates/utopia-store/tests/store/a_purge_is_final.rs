@@ -162,11 +162,14 @@ async fn fact(pool: &PgPool, f: &Fx, s: Uuid, o: Uuid, chunk: Uuid) -> anyhow::R
     .bind(o)
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id, quote) VALUES ($1, $2, 'q')")
-        .bind(id)
-        .bind(chunk)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO fact_evidence (fact_id, chunk_id, quote, document_id)
+         SELECT $1, id, 'q', document_id FROM chunks WHERE id = $2",
+    )
+    .bind(id)
+    .bind(chunk)
+    .execute(pool)
+    .await?;
     Ok(id)
 }
 

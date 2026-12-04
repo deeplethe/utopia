@@ -126,15 +126,17 @@ pub fn named_ids(kb: usize, names: usize) -> String {
     )
 }
 
-/// 查找用：实体 `{entity}` 有一条现行的名字事实 ILIKE 第 `${param}` 个参数。
-pub fn has_name_like(entity: &str, param: usize) -> String {
+/// 子串查找用：有现行名字事实匹配第 `${pattern}` 个参数的实体 id，库 id 在第 `${kb}` 个参数。
+///
+/// 按库、按名字谓词过滤，读的是这个库的名字事实（`facts_value_trgm_idx`），不是所有事实。
+/// 用 `lower() LIKE lower()` 而不是 `ILIKE`：与规范名那一半同一种折法，三元组索引只认这种写法
+pub fn names_like_ids(kb: usize, pattern: usize) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM facts nf
-                   JOIN relation_types nr ON nr.id = nf.predicate_id
-                  WHERE nf.subject_id = {entity}.id AND nf.kb_id = {entity}.kb_id
-                    AND nr.builtin AND nr.key = '{KNOWN_AS}'
-                    AND nf.invalidated_at IS NULL
-                    AND nf.object_value->>'value' ILIKE ${param})"
+        "SELECT nf.subject_id FROM facts nf
+                    JOIN relation_types nr ON nr.id = nf.predicate_id
+                   WHERE nf.kb_id = ${kb} AND nr.kb_id = ${kb} AND nr.builtin AND nr.key = '{KNOWN_AS}'
+                     AND nf.invalidated_at IS NULL AND nf.object_value IS NOT NULL
+                     AND lower(nf.object_value->>'value') LIKE lower(${pattern})"
     )
 }
 

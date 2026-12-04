@@ -25,7 +25,8 @@ pub const TOP_K: usize = 8;
 /// 0.4 上下的余弦——所以这条线比画像的 `SIM_ATTACH` 高。同样是待测量的临时值
 pub const SIM_FLOOR: f32 = 0.60;
 
-/// 名字事实 `$fact` 有身份来源的证据（0071 决定 4、5）：这样的名字不留向量
+/// 名字事实 `$fact` 有身份来源的证据（0071 决定 4、5）。写下证据时由触发器记进
+/// `identity_names`（0129），读的一头只认那张表；这里只在证据被收回时核对还有没有
 macro_rules! has_identity_evidence {
     ($fact:literal) => {
         concat!(
@@ -44,9 +45,9 @@ macro_rules! has_identity_evidence {
 /// `ORDER BY ... LIMIT` 不用排序。写成 JOIN，规划器沿 `facts_kb_id_key` 把整个库按 id 读一遍，
 /// 谓词只能逐行筛（#1296：20 万条事实的库上读 20 万行，这样读 2 万行）
 ///
-/// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）
-const PENDING_SQL: &str = concat!(
-    "SELECT f.id, f.subject_id, f.object_value->>'value'
+/// 有身份来源证据的名字不补向量，哪怕散文也提到它（0071 决定 4、5）：`identity_names` 里有它
+/// 就跳过，主键反连接，不再逐条算证据（#1472）
+const PENDING_SQL: &str = "SELECT f.id, f.subject_id, f.object_value->>'value'
        FROM facts f
        LEFT JOIN name_vectors v ON v.fact_id = f.id
       WHERE f.kb_id = $1
@@ -54,15 +55,12 @@ const PENDING_SQL: &str = concat!(
                                WHERE nr.kb_id = $1 AND nr.builtin AND nr.key = $2)
         AND f.invalidated_at IS NULL AND f.object_value IS NOT NULL
         AND v.fact_id IS NULL
-        AND NOT ",
-    has_identity_evidence!("f.id"),
-    "
+        AND NOT EXISTS (SELECT 1 FROM identity_names m WHERE m.fact_id = f.id)
       ORDER BY f.id
-      LIMIT $3"
-);
+      LIMIT $3";
 
 /// 还没有向量的名字事实：现行的、`known_as` 上的、`name_vectors` 里没有它的、
-/// 没有身份来源证据的。
+/// 不是身份名的。
 /// 按写入先后取（`facts.id` 是 uuid v7，按它排即按写入排；这张表没有 created_at——
 /// 端到端跑出来的：按一个不存在的列排，补向量每篇都静默失败），一次取一批
 pub async fn pending(
@@ -83,18 +81,80 @@ const DROP_FOR_SOURCE_SQL: &str = "DELETE FROM name_vectors v
           USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
           WHERE fe.fact_id = v.fact_id AND d.source_id = $1";
 
+const MARK_FOR_SOURCE_SQL: &str = "INSERT INTO identity_names (fact_id)
+          SELECT DISTINCT fe.fact_id FROM fact_evidence fe
+            JOIN documents d ON d.id = fe.document_id
+            JOIN facts f ON f.id = fe.fact_id
+            JOIN relation_types r ON r.id = f.predicate_id AND r.builtin AND r.key = $2
+           WHERE d.source_id = $1
+          ON CONFLICT DO NOTHING";
+
+const CLEAR_FOR_SOURCE_SQL: &str = concat!(
+    "DELETE FROM identity_names m USING fact_evidence fe JOIN documents d ON d.id = fe.document_id
+      WHERE fe.fact_id = m.fact_id AND d.source_id = $1 AND NOT ",
+    has_identity_evidence!("m.fact_id")
+);
+
 const DROP_FOR_DOCUMENT_SQL: &str = "DELETE FROM name_vectors v USING fact_evidence fe
           WHERE fe.fact_id = v.fact_id AND fe.document_id = $1";
 
-/// 来源刚开了身份名（0071 决定 6）：删掉有它文档证据的名字向量，与改配置同一个事务
+/// 等这个来源上正在写身份名证据的事务提交，并挡住之后的，直到改开关的事务提交：与 0129 触发器
+/// 取的共享锁是同一把。只有翻转身份名开关时取，改名、改别的配置不等物化
+async fn lock_source_marks(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('identity_names:' || $1::text, 0))")
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 来源刚开了身份名（0071 决定 6）：有它文档证据的名字记为身份名，向量删掉，与改配置同一个事务
 pub async fn drop_for_source(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     source_id: Uuid,
 ) -> AppResult<()> {
+    lock_source_marks(tx, source_id).await?;
+    sqlx::query(MARK_FOR_SOURCE_SQL)
+        .bind(source_id)
+        .bind(crate::names::KNOWN_AS)
+        .execute(&mut **tx)
+        .await?;
     sqlx::query(DROP_FOR_SOURCE_SQL)
         .bind(source_id)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+
+/// 来源刚关了身份名（0071 决定 6）：有它文档证据、别的身份来源也没有证据的名字不再是身份名，
+/// 重新等着补向量。在改了配置的那个事务里调
+pub async fn clear_for_source(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source_id: Uuid,
+) -> AppResult<()> {
+    lock_source_marks(tx, source_id).await?;
+    sqlx::query(CLEAR_FOR_SOURCE_SQL)
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// 证据被收回（撤回合并，#1426）：这些名字要是没有身份证据了，就不再是身份名
+pub async fn clear_without_identity_evidence(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    facts: &[Uuid],
+) -> AppResult<()> {
+    sqlx::query(concat!(
+        "DELETE FROM identity_names m WHERE m.fact_id = ANY($1) AND NOT ",
+        has_identity_evidence!("m.fact_id")
+    ))
+    .bind(facts)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -107,7 +167,8 @@ pub async fn drop_for_document(pool: &PgPool, document_id: Uuid) -> AppResult<()
     Ok(())
 }
 
-/// 合并把重复名字的证据抄到了存活的名字上（#1426）：其中有了身份证据的，删掉向量
+/// 合并把重复名字的证据抄到了存活的名字上（#1426）：抄过去的证据若是身份证据，触发器已记下
+/// 这个名字，这里删它的向量
 pub async fn drop_with_identity_evidence(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     facts: &[Uuid],
@@ -115,10 +176,10 @@ pub async fn drop_with_identity_evidence(
     if facts.is_empty() {
         return Ok(());
     }
-    sqlx::query(concat!(
-        "DELETE FROM name_vectors v WHERE v.fact_id = ANY($1) AND ",
-        has_identity_evidence!("v.fact_id")
-    ))
+    sqlx::query(
+        "DELETE FROM name_vectors v USING identity_names m
+          WHERE v.fact_id = ANY($1) AND m.fact_id = v.fact_id",
+    )
     .bind(facts)
     .execute(&mut **tx)
     .await?;
@@ -127,7 +188,7 @@ pub async fn drop_with_identity_evidence(
 
 /// 写一批名字向量：`(fact_id, entity_id, embedding)`。同一条事实重写就覆盖（换了模型
 /// 重算）。第一次写下这个维度的向量，索引就该排上了（0035）。
-/// 写的时候再查一次身份证据：补向量算到一半，来源开了身份名或身份文档抽完删过一轮，
+/// 写的时候再查一次：补向量算到一半，来源开了身份名或身份文档抽完删过一轮，
 /// 这里不能把它写回去
 pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -> AppResult<()> {
     if items.is_empty() {
@@ -135,12 +196,12 @@ pub async fn set(pool: &PgPool, kb_id: Uuid, items: &[(Uuid, Uuid, Vec<f32>)]) -
     }
     let mut tx = pool.begin().await?;
     for (fact_id, entity_id, emb) in items {
-        sqlx::query(concat!(
+        sqlx::query(
             "INSERT INTO name_vectors (fact_id, kb_id, entity_id, embedding)
-                 SELECT $1::uuid, $2::uuid, $3::uuid, $4::vector WHERE NOT ",
-            has_identity_evidence!("$1"),
-            " ON CONFLICT (fact_id) DO UPDATE SET embedding = EXCLUDED.embedding"
-        ))
+                 SELECT $1::uuid, $2::uuid, $3::uuid, $4::vector
+                  WHERE NOT EXISTS (SELECT 1 FROM identity_names m WHERE m.fact_id = $1)
+                 ON CONFLICT (fact_id) DO UPDATE SET embedding = EXCLUDED.embedding",
+        )
         .bind(fact_id)
         .bind(kb_id)
         .bind(entity_id)

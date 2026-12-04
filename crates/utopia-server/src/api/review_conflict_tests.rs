@@ -100,7 +100,7 @@ async fn human_conflict_dates_and_settlement_commit_with_the_actor() -> anyhow::
                  SELECT '{statement}',kb_id,subject_id,object_value,'open','starts',confidence FROM facts WHERE id='{new}';
              INSERT INTO typed_fact_sources(fact_id,statement_id) VALUES ('{new}','{statement}');
              UPDATE facts SET from_statement_id='{statement}' WHERE id='{new}';
-             INSERT INTO fact_evidence(fact_id,chunk_id,quote) VALUES ('{new}','{chunk}','The lease starts in June 2024.');
+             INSERT INTO fact_evidence(fact_id,chunk_id,document_id,quote) VALUES ('{new}','{chunk}','{document}','The lease starts in June 2024.');
              INSERT INTO fact_qualifiers(fact_id,qualifier_type_id,value) VALUES ('{new}','{predicate}','\"approved\"');"
         )).execute(&pool).await?;
         let before = counts(&pool, kb).await?;

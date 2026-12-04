@@ -108,6 +108,8 @@ docker compose --profile app up -d
 docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app up -d --build
 ```
 
+Kubernetes 上可用社区维护的 Helm chart，见 [`deploy/chart`](deploy/chart/README.md)。
+
 ### 本地开发
 
 ```bash
@@ -134,7 +136,7 @@ cd web && pnpm install && pnpm dev
 
 ## 当前状态
 
-Utopia 仍处于 **v0.1**。数据库 schema 会随版本演进，迁移只前滚、不提供回退 —— 生产环境请用 `UTOPIA_IMAGE` 锁定具体版本，并在升级前备份数据库与 `data` 目录。
+Utopia 仍处于 **v0.1**。数据库 schema 会随版本演进，迁移只前滚、不提供回退 —— 生产环境请用 `UTOPIA_IMAGE` 锁定具体版本，并在升级前备份数据库与 `data` 目录。有些迁移会在大表上建索引，建完之前挡住这些表的写入；迁移文件开头会写明，大库升级时最好预留一段停写时间。
 
 公网部署前请阅读 [SECURITY.md](SECURITY.md)。
 

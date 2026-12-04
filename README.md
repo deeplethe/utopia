@@ -107,6 +107,8 @@ Or build from source:
 docker compose -f docker-compose.yml -f docker-compose.build.yml --profile app up -d --build
 ```
 
+For Kubernetes, a community-maintained Helm chart lives in [`deploy/chart`](deploy/chart/README.md).
+
 ### Local development
 
 ```bash
@@ -132,7 +134,7 @@ cd web && pnpm install && pnpm dev
 
 ## Status
 
-Utopia is still at **v0.1**. The database schema evolves between versions and migrations only roll forward, with no rollback. Pin a specific version with `UTOPIA_IMAGE` in production, and back up the database along with the `data` directory before upgrading.
+Utopia is still at **v0.1**. The database schema evolves between versions and migrations only roll forward, with no rollback. Pin a specific version with `UTOPIA_IMAGE` in production, and back up the database along with the `data` directory before upgrading. Some migrations build indexes on large tables and block writes to them until they finish; the migration file's header says so, and on a large base it is worth planning a short write pause for the upgrade.
 
 Please read [SECURITY.md](SECURITY.md) before exposing it to the public internet.
 

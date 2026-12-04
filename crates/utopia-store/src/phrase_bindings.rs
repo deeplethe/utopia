@@ -115,7 +115,8 @@ pub async fn signatures<'e>(
 }
 
 /// 一篇文档里活着的开放陈述落在哪些签名上（键同 [`PhraseSignature::key`]）。推送来的
-/// 文档抽完，本体只判这些签名（#1242）；别的签名还是对齐器的
+/// 文档抽完，本体只判这些签名（#1242）；别的签名还是对齐器的。
+/// 证据按 `fact_evidence.document_id` 找（有索引），不经没有索引的 `chunk_id`（#1471）
 pub async fn signature_keys_of_document(
     pool: &PgPool,
     kb_id: Uuid,
@@ -128,8 +129,8 @@ pub async fn signature_keys_of_document(
       LEFT JOIN entities o ON o.id = f.object_id
           WHERE f.kb_id = $1 AND f.layer = 'open' AND f.invalidated_at IS NULL
             AND f.phrase IS NOT NULL AND btrim(f.phrase) <> ''
-            AND EXISTS (SELECT 1 FROM fact_evidence fe JOIN chunks c ON c.id = fe.chunk_id
-                         WHERE fe.fact_id = f.id AND c.document_id = $2)",
+            AND EXISTS (SELECT 1 FROM fact_evidence fe
+                         WHERE fe.fact_id = f.id AND fe.document_id = $2)",
         phrase = phrase_sql("f.phrase")
     );
     Ok(sqlx::query_as(&sql)
