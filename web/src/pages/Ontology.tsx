@@ -2446,7 +2446,9 @@ function MissesPanel({
   const adoptOrWarn = (section: Section, key: string) => {
     const p = (proposals?.[section] ?? []).find((x) => x.key === key);
     if (!p) return;
-    const dups = p.label ? duplicatesOf(section, p.label) : [];
+    // 「用已有的」不新建元素，只是把形状绑到已有条目上——没有重复风险，不弹预警。
+    // 只有新建（类/关系/属性）才检查同名
+    const dups = section === "map_to" ? [] : p.label ? duplicatesOf(section, p.label) : [];
     if (dups.length === 0) {
       adopt.mutate({ section, key });
       return;
