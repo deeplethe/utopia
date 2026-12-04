@@ -1305,6 +1305,12 @@ pub async fn add_evidence_located(
     Ok(())
 }
 
+const NODE_COLUMNS_BEFORE_DEGREE: &str = "e.id, e.canonical_name AS name, t.key AS type_key,
+        t.label AS type_label,
+        coalesce(t.color, '#94a3b8') AS color,
+        coalesce(t.shape, 'circle') AS shape,
+        e.disambiguator";
+
 /// 所有图查询共用的取节点语句。
 ///
 /// **LEFT JOIN，不是 JOIN**（0009）。没判出类型的实体照样是图上的节点：它有名字、
@@ -1326,14 +1332,42 @@ fn node_sql(as_of: Option<usize>, owner: Option<usize>) -> String {
     // 名字事实不算度数（0041）：每个实体至少有一个名字，数进去所有节点一起变大一号
     let not_name = crate::names::not_a_name("f");
     format!(
-        "SELECT e.id, e.canonical_name AS name, t.key AS type_key,
-        t.label AS type_label,
-        coalesce(t.color, '#94a3b8') AS color,
-        coalesce(t.shape, 'circle') AS shape,
-        e.disambiguator,
+        "SELECT {NODE_COLUMNS_BEFORE_DEGREE},
         (SELECT count(*) FROM facts f
          WHERE f.kb_id = e.kb_id AND ({subject} = e.id OR {object} = e.id) AND {held} AND {not_name}) AS degree
      FROM entities e LEFT JOIN entity_types t ON t.id = e.type_id"
+    )
+}
+
+/// 概览的取节点语句。回放时沿用 `node_sql` 逐实体数；「现在」则把全库的度数一趟数完再连到实体上：
+/// 逐个实体去查事实，在几十万实体的库里跑了六分钟也没跑完。
+fn overview_nodes_sql(replay: bool) -> String {
+    let visible = crate::record_axis::entity_visible_at("e", replay.then_some(3));
+    if replay {
+        return format!(
+            "{} WHERE e.kb_id = $1 AND {visible} ORDER BY degree DESC, e.created_at LIMIT $2",
+            node_sql(Some(3), Some(3)),
+        );
+    }
+    let held = crate::record_axis::facts_held_at("f", None);
+    let not_name = crate::names::not_a_name("f");
+    // 宾语就是主语的事实在这个节点上是一条边，不是两条
+    format!(
+        "WITH degrees AS (
+           SELECT ends.id, count(*) AS degree FROM (
+             SELECT f.subject_id AS id FROM facts f
+              WHERE f.kb_id = $1 AND {held} AND {not_name}
+             UNION ALL
+             SELECT f.object_id FROM facts f
+              WHERE f.kb_id = $1 AND {held} AND {not_name}
+                AND f.object_id IS NOT NULL AND f.object_id <> f.subject_id
+           ) ends GROUP BY ends.id)
+         SELECT {NODE_COLUMNS_BEFORE_DEGREE}, coalesce(d.degree, 0) AS degree
+           FROM entities e
+           LEFT JOIN degrees d ON d.id = e.id
+           LEFT JOIN entity_types t ON t.id = e.type_id
+          WHERE e.kb_id = $1 AND {visible}
+          ORDER BY degree DESC, e.created_at LIMIT $2"
     )
 }
 
@@ -1356,16 +1390,12 @@ pub async fn overview(
     at: Option<chrono::DateTime<chrono::Utc>>,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
 ) -> AppResult<(Vec<GraphNode>, Vec<GraphEdge>, i64, i64)> {
-    let nodes: Vec<GraphNode> = sqlx::query_as(&format!(
-        "{} WHERE e.kb_id = $1 AND {visible} ORDER BY degree DESC, e.created_at LIMIT $2",
-        node_sql(as_of.map(|_| 3), as_of.map(|_| 3)),
-        visible = crate::record_axis::entity_visible_at("e", as_of.map(|_| 3)),
-    ))
-    .bind(kb_id)
-    .bind(limit)
-    .bind(as_of)
-    .fetch_all(pool)
-    .await?;
+    let nodes: Vec<GraphNode> = sqlx::query_as(&overview_nodes_sql(as_of.is_some()))
+        .bind(kb_id)
+        .bind(limit)
+        .bind(as_of)
+        .fetch_all(pool)
+        .await?;
 
     let ids: Vec<Uuid> = nodes.iter().map(|n| n.id).collect();
     let edges = edges_among(pool, kb_id, &ids, at, as_of).await?;
@@ -2778,3 +2808,7 @@ mod temporal_shape_tests {
         .is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "graph_overview_plan_tests.rs"]
+mod overview_plan_tests;
