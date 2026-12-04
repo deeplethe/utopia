@@ -31,7 +31,7 @@ async fn the_worker_reports_the_outcome_it_persists() -> anyhow::Result<()> {
                     job.payload["outcome_test"] == ours.as_str(),
                     "not this test's job"
                 );
-                if job.kind == "deferred_test" {
+                if job.payload["case"] == "deferred" {
                     return Err(anyhow::anyhow!("index busy")
                         .context(utopia_core::Deferred::new(Duration::from_secs(17))));
                 }
@@ -40,25 +40,24 @@ async fn the_worker_reports_the_outcome_it_persists() -> anyhow::Result<()> {
         },
         move |job: &jobs::Job, outcome, _| {
             if job.payload["outcome_test"] == reporting_mark.as_str() {
-                reported.send((job.kind.clone(), outcome)).unwrap();
+                let case = job.payload["case"].as_str().unwrap_or_default().to_string();
+                reported.send((case, outcome)).unwrap();
             }
         },
     ));
     let result = async {
-        jobs::enqueue_with_max_attempts(
-            &pool,
-            "panic_test",
-            serde_json::json!({ "outcome_test": mark }),
-            1,
-        )
-        .await?;
         let deferred_since = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        jobs::enqueue_with_max_attempts(
-            &pool,
-            "deferred_test",
-            serde_json::json!({ "outcome_test": mark, "deferred_since": deferred_since }),
-            1,
+        // 优先级 0 的 kind、放在一百年前，排在别的测试剩下的任务前面：那些任务报错后马上重排队，
+        // 排在它们后面就等不到
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, max_attempts, run_at)
+             SELECT 'noop', payload, 1, now() - interval '100 years' FROM unnest($1::jsonb[]) payload",
         )
+        .bind(vec![
+            serde_json::json!({ "outcome_test": mark, "case": "panic" }),
+            serde_json::json!({ "outcome_test": mark, "case": "deferred", "deferred_since": deferred_since }),
+        ])
+        .execute(&pool)
         .await?;
         let mut reports = Vec::new();
         for _ in 0..2 {
@@ -77,8 +76,8 @@ async fn the_worker_reports_the_outcome_it_persists() -> anyhow::Result<()> {
     assert_eq!(
         result?,
         vec![
-            Some(("deferred_test".to_string(), "failed")),
-            Some(("panic_test".to_string(), "failed")),
+            Some(("deferred".to_string(), "failed")),
+            Some(("panic".to_string(), "failed")),
         ]
     );
     Ok(())
