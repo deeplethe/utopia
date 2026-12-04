@@ -17,9 +17,9 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use utopia_core::AppError;
+use utopia_core::models::Role;
 use uuid::Uuid;
 
-use super::documents_routes::require_reader_kb;
 use crate::auth::SessionOrToken;
 use crate::error::ApiResult;
 use crate::rdf::{self, Format, Names, SharedBuf, Sink};
@@ -41,7 +41,15 @@ pub async fn export(
     Path(kb_id): Path<Uuid>,
     Query(q): Query<ExportQuery>,
 ) -> ApiResult<Response> {
-    let kb = require_reader_kb(&state, &reader, kb_id).await?;
+    // 2026-11-30：导出从 Viewer 提到 Admin。读者本来就能
+    // 一页页读走同样的事实，但导出是一个请求交出整个账本——这个出口只留给
+    // 库管理员。令牌依旧只收窄（0014）：有效角色 = 人的角色 ∩ 令牌范围，
+    // admin 的读令牌仍可导，viewer 的令牌得到 403。
+    let kb =
+        utopia_store::access::require_kb(&state.pool, &reader.user, kb_id, Role::Admin).await?;
+    if !reader.reaches(kb_id) {
+        return Err(AppError::NotFound.into());
+    }
     let format = Format::parse(q.format.as_deref()).ok_or_else(|| {
         AppError::Validation("Unknown `format` (expected turtle or jsonld)".into())
     })?;

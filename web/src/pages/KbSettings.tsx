@@ -458,18 +458,22 @@ export function KbSettings() {
                 />
               )}
 
-              <SettingsCard
-                title={S.kbset.exportKb}
-                hint={S.kbset.exportKbNote}
-                action={
-                  <Button variant="secondary" size="sm"
-                    onClick={() => window.open(`/api/v1/kbs/${kbId}/export?format=turtle`)}
-                  >
-                    <Download size={14} />
-                    {S.kbset.exportKbAction}
-                  </Button>
-                }
-              />
+              {/* 导出只给库 admin/owner（后端同门槛：Role::Admin 起步）。
+                  viewer 连按钮都不该看到，点下去只会吃 403 */}
+              {["admin", "owner"].includes(kb.data?.my_role ?? "") && (
+                <SettingsCard
+                  title={S.kbset.exportKb}
+                  hint={S.kbset.exportKbNote}
+                  action={
+                    <Button variant="secondary" size="sm"
+                      onClick={() => window.open(`/api/v1/kbs/${kbId}/export?format=turtle`)}
+                    >
+                      <Download size={14} />
+                      {S.kbset.exportKbAction}
+                    </Button>
+                  }
+                />
+              )}
             </div>
           )}
 
