@@ -1146,6 +1146,17 @@ pub async fn delete(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // 已排队/运行中的抽取任务没有继续的意义：抽取器每个 chunk 前会发现文档已删，
+    // 空转到结束，白白占着 worker 名额和网关额度。这里直接停下，名额还给活着的文档。
+    // 用 failed 而不是 DELETE：失败任务留痕、看得见停因，也走「失败任务回队列」的旧路
+    sqlx::query(
+        "UPDATE jobs SET status = 'failed', last_error = 'document deleted', updated_at = now()
+          WHERE kind = 'extract_document' AND payload->>'document_id' = $1
+            AND status IN ('queued', 'running')",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
     let chunks: Vec<(Uuid,)> = sqlx::query_as(
         "UPDATE chunks SET superseded_at = now()
           WHERE document_id = $1 AND superseded_at IS NULL RETURNING id",
