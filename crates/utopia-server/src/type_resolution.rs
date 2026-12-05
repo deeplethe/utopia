@@ -514,12 +514,16 @@ async fn resolve_with(
         .ok_or_else(|| AppError::invalid("no_chat_model", "Chat model not configured"))?;
 
     let reply = client
-        .chat(&[utopia_llm::ChatMessage {
-            role: "user".into(),
-            content: adjudication_prompt(&items),
-        }])
+        .chat_at_streaming(
+            &[utopia_llm::ChatMessage {
+                role: "user".into(),
+                content: adjudication_prompt(&items),
+            }],
+            None,
+        )
         .await
-        .map_err(AppError::Other)?;
+        .map_err(AppError::Other)?
+        .text;
     let block = utopia_extract::json_block(&reply).map_err(AppError::Other)?;
     let parsed: VerdictReply =
         serde_json::from_str(&block).map_err(|e| AppError::Other(e.into()))?;

@@ -25,20 +25,31 @@ pub fn chat_client(s: &LlmSettings) -> Option<LlmClient> {
 
 /// 设置页「测试」用的对话客户端：设置与 [`chat_client`] 相同，超时短得多（#1354 评审）。
 /// 任务的客户端容得下五分钟的沉默，是因为推理模型先想再答；测试只问一个词，一个接了
-/// 连接却不说话的端点不该让人在设置页干等一刻钟
+/// 连接却不说话的端点不该让人在设置页干等一刻钟。部署把超时设得更短时听部署的（#1510）
 pub fn chat_probe_client(s: &LlmSettings) -> Option<LlmClient> {
     if !s.chat_ready() {
         return None;
     }
+    let (connect, read) = probe_timeouts(utopia_llm::configured_timeouts());
     Some(
         LlmClient::with_timeouts(
             s.chat_base_url.as_deref()?,
             s.chat_api_key.as_deref(),
             s.chat_model.as_deref()?,
-            std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(30),
+            connect,
+            read,
         )
         .with_reasoning_effort(s.chat_reasoning_effort.clone()),
+    )
+}
+
+/// 探测的超时：部署设的与探测自己的上限（建连 10 秒、读 30 秒）取短的
+fn probe_timeouts(
+    (connect, read): (std::time::Duration, std::time::Duration),
+) -> (std::time::Duration, std::time::Duration) {
+    (
+        connect.min(std::time::Duration::from_secs(10)),
+        read.min(std::time::Duration::from_secs(30)),
     )
 }
 

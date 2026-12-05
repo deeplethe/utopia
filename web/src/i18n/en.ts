@@ -1432,7 +1432,7 @@ export const en = {
     },
     chatShapeOk: "ok",
     chatShapeRefused: (error: string) => `refused: ${error}`,
-    chatShapeTimedOut: (error: string) => `timed out (${error})`,
+    chatShapeTimedOut: (error: string) => `timed out (${error}); the model may still be loading, try again`,
     okDim: (dim: number) => `Reachable and authenticated (dim ${dim})`,
     unsaved: "Unsaved changes. Save this card to test them.",
     readersTitle: "Reading scans and recordings",

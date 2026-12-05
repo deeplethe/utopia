@@ -73,6 +73,9 @@ services:
       UTOPIA_DB_MAX_CONNECTIONS: ${UTOPIA_DB_MAX_CONNECTIONS:-32}
       # 不设：被取代的分块一直留着向量。只写键名，理由同上面三条。
       UTOPIA_SUPERSEDED_VECTOR_DAYS:
+      # 不设：等 LLM 建连 10 秒、沉默 300 秒。本地模型首字节慢时调大读超时（见 .env.example）
+      UTOPIA_LLM_CONNECT_TIMEOUT_SECS:
+      UTOPIA_LLM_READ_TIMEOUT_SECS:
     volumes:
       # 原始文件（files/）与全文索引（index/）。不挂出来的话，容器一重建
       # 它们就没了，而库里的 documents 记录还在——引用全断且不报错。

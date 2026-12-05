@@ -257,7 +257,7 @@ pub async fn adjudicate_entities(state: &AppState, kb_id: Uuid) -> anyhow::Resul
                 Some(s) => llm_util::acquire_chat(state, s).await,
                 None => None,
             };
-            client.chat(&messages).await?
+            client.chat_at_streaming(&messages, None).await?.text
         };
         let (verdicts, repaired) = utopia_extract::parse_adjudication_repairing(&reply)?;
         if repaired {
@@ -534,9 +534,16 @@ mod tests {
                         }
                     }]})
                 } else {
-                    json!({"role":"assistant","content":json!({"verdicts":[{
+                    // 攒批裁决走流式（#1510）
+                    let content = json!({"verdicts":[{
                         "i":0,"verdict":"unsure","confidence":0.5
-                    }]}).to_string()})
+                    }]}).to_string();
+                    let frame = json!({"choices":[{"delta":{"content":content}}]});
+                    let done = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+                    return ResponseTemplate::new(200).set_body_raw(
+                        format!("data: {frame}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
+                        "text/event-stream",
+                    );
                 };
                 ResponseTemplate::new(200).set_body_json(json!({
                     "choices":[{"message":message,"finish_reason":"stop"}]

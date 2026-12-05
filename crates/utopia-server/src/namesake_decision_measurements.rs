@@ -130,7 +130,7 @@ impl Fx {
         if asks_batch {
             self.model.steps.lock().unwrap().push_back(Step {
                 prompt_has: "Alex Lee".into(),
-                stream: false,
+                stream: true,
                 text: json!({"verdicts":[{"i":0,"verdict":"same",
                     "confidence":confidence,
                     "why":"scripted same, independent of source gold"}]})

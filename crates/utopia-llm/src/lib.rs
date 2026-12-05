@@ -541,9 +541,65 @@ fn repeats_at_tail(text: &[u8]) -> bool {
     })
 }
 
+/// 部署设的建连与读超时（#1510）：`UTOPIA_LLM_CONNECT_TIMEOUT_SECS`、
+/// `UTOPIA_LLM_READ_TIMEOUT_SECS`，进程里只读一次。超时跟着部署的硬件走——CPU 上跑的
+/// 本地模型冷加载、读完一大段提示词，首字节前沉默几分钟是常事，[`READ_TIMEOUT`] 会把本来能
+/// 成的请求判死；托管的快端点反过来可以调小，早点失败。不设、为空、不是正整数秒，就用
+/// [`CONNECT_TIMEOUT`] 与 [`READ_TIMEOUT`]
+pub fn configured_timeouts() -> (Duration, Duration) {
+    static TIMEOUTS: std::sync::OnceLock<(Duration, Duration)> = std::sync::OnceLock::new();
+    *TIMEOUTS.get_or_init(|| {
+        let (timeouts, rejected) = timeouts_from(|name| std::env::var(name).ok());
+        for r in rejected {
+            tracing::warn!(
+                name = r.name,
+                value = %r.value,
+                default_secs = r.default.as_secs(),
+                "不是正整数秒，用缺省超时"
+            );
+        }
+        timeouts
+    })
+}
+
+/// 设了却读不成超时的一项：哪个变量、写的什么、退回到多少
+#[derive(Debug, PartialEq)]
+struct RejectedTimeout {
+    name: &'static str,
+    value: String,
+    default: Duration,
+}
+
+fn timeouts_from(
+    var: impl Fn(&str) -> Option<String>,
+) -> ((Duration, Duration), Vec<RejectedTimeout>) {
+    let mut rejected = Vec::new();
+    let mut secs = |name: &'static str, default: Duration| match var(name) {
+        None => default,
+        Some(raw) if raw.trim().is_empty() => default,
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => {
+                rejected.push(RejectedTimeout {
+                    name,
+                    value: raw,
+                    default,
+                });
+                default
+            }
+        },
+    };
+    let timeouts = (
+        secs("UTOPIA_LLM_CONNECT_TIMEOUT_SECS", CONNECT_TIMEOUT),
+        secs("UTOPIA_LLM_READ_TIMEOUT_SECS", READ_TIMEOUT),
+    );
+    (timeouts, rejected)
+}
+
 impl LlmClient {
     pub fn new(base_url: &str, api_key: Option<&str>, model: &str) -> Self {
-        Self::with_timeouts(base_url, api_key, model, CONNECT_TIMEOUT, READ_TIMEOUT)
+        let (connect, read) = configured_timeouts();
+        Self::with_timeouts(base_url, api_key, model, connect, read)
     }
 
     /// 推理强度（`reasoning_effort`）。推理模型默认边想边答，抽取一次调用出的 token 九成是
@@ -561,8 +617,8 @@ impl LlmClient {
         body
     }
 
-    /// 超时可注入，只为**测得动**——生产走 [`LlmClient::new`]。
-    /// 拿 300 秒去测一次挂死要跑 5 分钟，那样的测试没人会留着。
+    /// 超时可注入：测试拿它测得动（拿 300 秒去测一次挂死要跑 5 分钟，那样的测试没人会留着），
+    /// 设置页的探测拿它把超时收短。任务走 [`LlmClient::new`]，用部署设的超时
     pub fn with_timeouts(
         base_url: &str,
         api_key: Option<&str>,
@@ -1571,6 +1627,66 @@ fn number_with_separators(word: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    fn timeouts_with(
+        connect: Option<&str>,
+        read: Option<&str>,
+    ) -> ((Duration, Duration), Vec<RejectedTimeout>) {
+        timeouts_from(|name| match name {
+            "UTOPIA_LLM_CONNECT_TIMEOUT_SECS" => connect.map(String::from),
+            "UTOPIA_LLM_READ_TIMEOUT_SECS" => read.map(String::from),
+            _ => None,
+        })
+    }
+
+    /// 部署设了就按它，建连与读各管各的（#1510）
+    #[test]
+    fn timeouts_follow_the_deployment_settings() {
+        assert_eq!(
+            timeouts_with(Some("30"), Some(" 1800 ")),
+            ((Duration::from_secs(30), Duration::from_secs(1800)), vec![])
+        );
+        assert_eq!(
+            timeouts_with(Some("3"), None),
+            ((Duration::from_secs(3), READ_TIMEOUT), vec![])
+        );
+    }
+
+    /// 没设、为空：安安静静用 10 秒 / 300 秒
+    #[test]
+    fn unset_or_blank_timeouts_keep_the_defaults() {
+        for unset in [None, Some(""), Some("  ")] {
+            assert_eq!(
+                timeouts_with(unset, unset),
+                ((Duration::from_secs(10), Duration::from_secs(300)), vec![]),
+                "{unset:?}"
+            );
+        }
+    }
+
+    /// 零、负数、不是数：用缺省，并说出是哪个变量、写的什么、退回到多少
+    #[test]
+    fn unreadable_timeouts_fall_back_and_say_so() {
+        for bad in ["0", "-5", "5m", "abc"] {
+            let (timeouts, rejected) = timeouts_with(Some(bad), Some(bad));
+            assert_eq!(timeouts, (CONNECT_TIMEOUT, READ_TIMEOUT), "{bad}");
+            assert_eq!(
+                rejected,
+                vec![
+                    RejectedTimeout {
+                        name: "UTOPIA_LLM_CONNECT_TIMEOUT_SECS",
+                        value: bad.into(),
+                        default: Duration::from_secs(10),
+                    },
+                    RejectedTimeout {
+                        name: "UTOPIA_LLM_READ_TIMEOUT_SECS",
+                        value: bad.into(),
+                        default: Duration::from_secs(300),
+                    },
+                ]
+            );
+        }
+    }
+
     /// 账目说 messages 装得下、超的是 completion：不是对话太长，按窗口剩下的余地重试；
     /// messages 本身装不下（或余地不到 1,024）才是上下文拒绝
     #[test]
