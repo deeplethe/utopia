@@ -316,7 +316,7 @@ async fn batch_looks(ctx: &Ctx<'_>, c: &Cluster) -> anyhow::Result<Vec<(usize, L
     let messages = utopia_extract::build_adjudication_messages(&batch);
     let reply = {
         let _permit = permit(ctx).await;
-        ctx.client.chat(&messages).await?
+        ctx.client.chat_at_streaming(&messages, None).await?.text
     };
     let (verdicts, repaired) = utopia_extract::parse_adjudication_repairing(&reply)?;
     if repaired {

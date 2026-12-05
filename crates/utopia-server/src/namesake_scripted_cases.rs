@@ -385,7 +385,7 @@ impl Fx {
                 .await?;
                 self.model.steps.lock().unwrap().push_back(Step {
                     prompt_has: "Alex Lee".into(),
-                    stream: false,
+                    stream: true,
                     // The reply only completes the caller. We test its INPUT, not model judgement.
                     text: json!({"verdicts":[{"i":0,"verdict":"different","confidence":0.99,
                         "why":"scripted transport reply"}]})

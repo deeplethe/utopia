@@ -143,11 +143,15 @@ async fn describe_data(
     );
     let _permit = llm_util::acquire_chat(state, settings).await;
     let reply = client
-        .chat(&[utopia_llm::ChatMessage {
-            role: "user".into(),
-            content: prompt,
-        }])
-        .await?;
+        .chat_at_streaming(
+            &[utopia_llm::ChatMessage {
+                role: "user".into(),
+                content: prompt,
+            }],
+            None,
+        )
+        .await?
+        .text;
     let Some((description, questions)) = parse_description(&reply) else {
         anyhow::bail!(
             "description reply did not parse: {}",
@@ -324,11 +328,15 @@ async fn explore(state: &AppState, kb_id: Uuid, run: Uuid) -> anyhow::Result<()>
 
     let _permit = llm_util::acquire_chat(state, &settings).await;
     let reply = client
-        .chat(&[utopia_llm::ChatMessage {
-            role: "user".into(),
-            content: prompt,
-        }])
-        .await?;
+        .chat_at_streaming(
+            &[utopia_llm::ChatMessage {
+                role: "user".into(),
+                content: prompt,
+            }],
+            None,
+        )
+        .await?
+        .text;
     let json_str = reply
         .trim()
         .trim_start_matches("```json")

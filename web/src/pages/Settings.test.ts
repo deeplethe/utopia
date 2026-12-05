@@ -98,6 +98,20 @@ describe("chat test message", () => {
     expect(tools).toContain(S.settings.chatShapeRefused("HTTP 400"));
   });
 
+  it("says a timed-out model may still be loading", () => {
+    // #1510：本地模型冷加载时首字节要等很久，超时不等于端点坏了
+    const text = chatTestMessage({
+      ok: false,
+      checks: {
+        plain: { ok: false, timed_out: true, error: "no answer within 30 s" },
+        streaming: { ok: true },
+        tools: { ok: true },
+      },
+    });
+    expect(text.split("\n")[0]).toContain("no answer within 30 s");
+    expect(text.split("\n")[0]).toContain("may still be loading");
+  });
+
   it("falls back to one sentence when the server sends no checks", () => {
     expect(chatTestMessage({ ok: false, error: "Not configured" })).toBe("Not configured");
   });

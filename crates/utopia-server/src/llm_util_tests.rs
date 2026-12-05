@@ -98,3 +98,24 @@ async fn lowering_the_limit_takes_effect_as_in_flight_calls_return() {
     drop(second);
     assert!(timeout(SOON, &mut waiting).await.is_ok());
 }
+
+/// 设置页的探测听部署的超时，但不超过自己的 10 秒 / 30 秒（#1510）
+#[test]
+fn the_probe_takes_the_shorter_of_the_deployment_timeouts_and_its_own_cap() {
+    let secs = Duration::from_secs;
+    assert_eq!(
+        super::probe_timeouts((secs(10), secs(300))),
+        (secs(10), secs(30)),
+        "defaults: the probe keeps its own cap"
+    );
+    assert_eq!(
+        super::probe_timeouts((secs(60), secs(1800))),
+        (secs(10), secs(30)),
+        "a slow local model does not make the settings Test wait half an hour"
+    );
+    assert_eq!(
+        super::probe_timeouts((secs(3), secs(5))),
+        (secs(3), secs(5)),
+        "a deployment that wants to fail fast fails fast in the Test too"
+    );
+}
