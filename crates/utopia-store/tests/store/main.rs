@@ -22,11 +22,16 @@
 //!   过滤——修正行、重复行都按全库找，会改到别的测试正在物化、改写的行。
 //! - `a_row_a_rule_implied_follows_its_statements`：把迁移 0101 原样跑一遍，同样不按 kb
 //!   过滤——它按来源重算全库类型化行的见证，会改到别的测试正在物化的行。
+//! - `a_document_waits_for_one_queued_extraction`：把迁移 0128 原样跑一遍，它删全库排着的重复抽取，
+//!   不按 kb 过滤，会删掉别的测试正排着的抽取；还要先拆掉它建的唯一索引才排得出重复。
 //! - `a_due_base_is_queued_once`：`queue_due_inferences` 扫全库到期的库。0050 起新建的库开着
 //!   推理又从没推过，别的测试刚建的库全算到期，会被它排上推理任务——数自己库任务的测试
 //!   （比如 lib 单元测试里的 `phrase_bindings_delivery_tests`）就会多数出一个。
 //! - `intake_runs_while_model_work_holds_every_slot`：同样起真实的 `run_worker`，同样会认领
 //!   库里任何排队任务，不是自己的就报错。
+//! - `an_idle_worker_claims_one_job_while_memory_is_short`：同上，内存读数由测试给。
+//! - `the_worker_reports_the_outcome_it_persists`：同样起真实的 `run_worker`，同样会认领
+//!   库里任何排队任务，不是自己的就报错；panic 与推迟窗口已过两种情形合在一个测试里，免得并行抢任务。
 //!
 //! 新加测试默认放这个目录；只有碰上面那类全局状态时才放顶层，并在这里补一行为什么。
 mod a_batch_decides_like_a_person;
@@ -78,6 +83,7 @@ mod a_purge_is_final;
 mod a_purge_judges_its_blobs_once;
 mod a_qualifier_is_not_the_edges_identity;
 mod a_question_picks_its_definitions;
+mod a_re_push_that_moves_lines_moves_the_typed_rows_lines_too;
 mod a_reader_keeps_its_key_for_its_provider;
 mod a_relation_points_only_inside_its_own_kb;
 mod a_remembered_episode_strips_nul;
@@ -102,6 +108,7 @@ mod a_source_kind_is_listed_once;
 mod a_source_reaches_only_where_it_was_granted;
 mod a_statement_is_attested_by_what_its_document_says;
 mod a_stopped_chat_is_replayed_as_incomplete;
+mod a_substring_search_matches_names_and_aliases_only;
 mod a_time_mention_is_resolved_against_its_document;
 mod a_time_mention_is_words_not_a_date;
 mod a_timeline_holds_whatever_the_order;
@@ -123,7 +130,9 @@ mod an_event_holds_at_the_moment_it_names;
 mod an_exact_name_search_returns_only_that_entity;
 mod an_exploration_says_what_it_covered;
 mod an_export_carries_the_whole_ledger;
+mod an_extraction_is_queued_once_per_document;
 mod an_identity_name_attaches_by_its_exact_name;
+mod an_implied_row_reads_the_role_words_of_the_statement_that_implied_it;
 mod an_instance_list_names_what_a_type_lacks;
 mod an_old_version_keeps_no_vector;
 mod an_open_statement_keeps_the_documents_words;

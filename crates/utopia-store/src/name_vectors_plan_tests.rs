@@ -47,7 +47,17 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
                FROM generate_series(1, 2000) n",
             vec![kb, thing, named, other],
         ),
+        (
+            "CREATE TEMP TABLE identity_names (LIKE public.identity_names INCLUDING ALL) ON COMMIT DROP",
+            vec![],
+        ),
+        (
+            "INSERT INTO identity_names (fact_id)
+             SELECT id FROM facts WHERE kb_id = $1 AND predicate_id = $2 ORDER BY id LIMIT 50",
+            vec![kb, named],
+        ),
         ("ANALYZE facts", vec![]),
+        ("ANALYZE pg_temp.identity_names", vec![]),
     ] {
         let mut q = sqlx::query(sql);
         for id in ids {
@@ -66,6 +76,8 @@ async fn pending_reads_the_name_facts_through_the_predicate_index() -> anyhow::R
     let plan = plan.join("\n");
     assert!(plan.contains("facts_live_predicate_idx"), "{plan}");
     assert!(!plan.contains("Sort"), "{plan}");
+    assert!(plan.contains("identity_names_pkey"), "{plan}");
+    assert!(!plan.contains("fact_evidence"), "{plan}");
     Ok(())
 }
 

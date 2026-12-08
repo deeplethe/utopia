@@ -187,6 +187,45 @@ pub async fn enqueue_with_max_attempts_tx(
     Ok(id)
 }
 
+/// 排一份 `extract_document`，返回排着的那份的 id。同一篇文档、同一个提议人已经有一份没动过的
+/// 排着，就并进那一份：`DO UPDATE` 锁住它直到提交，worker 认领时跳过它；它已被认领走，
+/// 唯一索引里就没有它，照常另排一份。唯一索引 `jobs_one_queued_extraction_per_proposal`
+/// 挡着，两处同时排也不会各插一份。
+pub async fn enqueue_extraction(pool: &PgPool, payload: serde_json::Value) -> AppResult<i64> {
+    let mut tx = pool.begin().await?;
+    let id = enqueue_extraction_tx(&mut tx, payload).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn enqueue_extraction_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payload: serde_json::Value,
+) -> AppResult<i64> {
+    Ok(enqueue_extractions_tx(tx, &[payload]).await?[0])
+}
+
+/// 同 [`enqueue_extraction_tx`]，一次排多篇；`payloads` 里不能有两份撞同一行
+pub async fn enqueue_extractions_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    payloads: &[serde_json::Value],
+) -> AppResult<Vec<i64>> {
+    let ids = sqlx::query_scalar(
+        "INSERT INTO jobs (kind, payload)
+         SELECT 'extract_document', p FROM unnest($1::jsonb[]) AS t(p)
+         ON CONFLICT ((payload->>'document_id'), (coalesce(payload->>'proposed_by', '')),
+                      (coalesce(payload->>'proposed_token', '')))
+            WHERE kind = 'extract_document' AND status = 'queued' AND attempts = 0
+         DO UPDATE SET payload = jobs.payload
+         RETURNING id",
+    )
+    .bind(payloads)
+    .fetch_all(&mut **tx)
+    .await?;
+    notify_worker_tx(tx).await?;
+    Ok(ids)
+}
+
 /// 同 [`enqueue_with_max_attempts_tx`]，但 `after` 之后才到期。从插入这一刻
 /// （`clock_timestamp()`）算起：`now()` 是事务开始的时刻，事务长了，提交时延迟已经用掉
 pub async fn enqueue_with_max_attempts_after_tx(
@@ -302,6 +341,18 @@ const KB_SCOPE: &str = "(
             SELECT 1 FROM sources s
              WHERE s.id::text = j.payload->>'source_id' AND s.kb_id = $KB)))";
 
+/// 失败的抽取排回去会撞 `jobs_one_queued_extraction_per_proposal`：同一篇文档、同一个提议人
+/// 已经排着一份没动过的，或者还有更早失败、同样在 `since` 之内的一份会先排回去。
+/// 这样的不动，留在 failed——排着的那份读的是同样的块，留着也不丢活
+const EXTRACTION_ALREADY_COVERED: &str = "j.kind = 'extract_document' AND EXISTS (
+       SELECT 1 FROM jobs o
+        WHERE o.kind = 'extract_document'
+          AND o.payload->>'document_id' = j.payload->>'document_id'
+          AND coalesce(o.payload->>'proposed_by', '') = coalesce(j.payload->>'proposed_by', '')
+          AND coalesce(o.payload->>'proposed_token', '') = coalesce(j.payload->>'proposed_token', '')
+          AND ((o.status = 'queued' AND o.attempts = 0) OR (o.status = 'failed' AND o.id < j.id
+                AND ($2::timestamptz IS NULL OR o.updated_at >= $2))))";
+
 /// 把范围内的 failed 任务放回队列：`attempts` 归零、立即到期。
 ///
 /// RSS hydration is excluded: its source admission policy owns retries.
@@ -315,15 +366,30 @@ pub async fn requeue_failed(pool: &PgPool, scope: RequeueScope<'_>) -> AppResult
           WHERE j.status = 'failed' AND j.kind <> 'hydrate_rss_entry'
             AND ($1::text IS NULL OR j.kind = $1)
             AND ($2::timestamptz IS NULL OR j.updated_at >= $2)
-            AND ($3::uuid IS NULL OR {})",
-        KB_SCOPE.replace("$KB", "$3")
+            AND ($3::uuid IS NULL OR {})
+            AND NOT ({})",
+        KB_SCOPE.replace("$KB", "$3"),
+        EXTRACTION_ALREADY_COVERED
     );
-    let res = sqlx::query(&sql)
-        .bind(scope.kind)
-        .bind(scope.failed_since)
-        .bind(scope.kb_id)
-        .execute(&mut *tx)
-        .await?;
+    // 这条 UPDATE 取了快照之后一次推送排了同一份抽取，排回去的那份就撞上唯一索引。
+    // 重来一遍：新快照看得见它，那份留在 failed
+    let res = loop {
+        match sqlx::query(&sql)
+            .bind(scope.kind)
+            .bind(scope.failed_since)
+            .bind(scope.kb_id)
+            .execute(&mut *tx)
+            .await
+        {
+            Err(e)
+                if e.as_database_error().and_then(|d| d.constraint())
+                    == Some("jobs_one_queued_extraction_per_proposal") =>
+            {
+                tx = pool.begin().await?
+            }
+            res => break res?,
+        }
+    };
     let count = res.rows_affected();
     if count > 0 {
         notify_worker_tx(&mut tx).await?;
@@ -475,6 +541,13 @@ enum JobOutcome {
 }
 
 impl JobOutcome {
+    fn of(job: &Job, result: &anyhow::Result<()>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(err) => Self::failed(job, err),
+        }
+    }
+
     fn failed(job: &Job, err: &anyhow::Error) -> Self {
         let terminal = utopia_core::is_terminal(err);
         // Terminal 优先；结果写回重试沿用同一分类和完整错误原文。
@@ -491,13 +564,13 @@ impl JobOutcome {
     }
 }
 
-/// true = 本次写入；false = 已结束或领取失效。两者都结束这次写回。
+/// Some(标签) = 本次写入的结果（"ok"、"retry"、"failed"）；None = 已结束或领取失效，什么也没写。两者都结束这次写回。
 async fn persist_outcome(
     pool: &PgPool,
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) -> AppResult<bool> {
+) -> AppResult<Option<&'static str>> {
     let JobOutcome::Failed {
         error,
         backoff_secs,
@@ -513,12 +586,14 @@ async fn persist_outcome(
         .bind(job.locked_at)
         .execute(pool)
         .await?;
-        return Ok(res.rows_affected() > 0);
+        return Ok((res.rows_affected() > 0).then_some("ok"));
     };
 
     if let Some(secs) = deferred_secs {
         // Deferred 退回认领消耗的次数；等待窗口耗尽后才走普通失败预算。
         // 等待窗口和下次运行时刻固定在 handler 完成时，不随写回重试滑动。
+        // attempts 退回 0 的 extract_document 会撞 `jobs_one_queued_extraction_per_proposal`
+        // 要是同一份已有排着的；抽取不会 Deferred，哪天会了，这里得先挡
         let res = sqlx::query(
             "UPDATE jobs SET status = 'queued', last_error = $2,
                     attempts = GREATEST(0, attempts - 1),
@@ -539,15 +614,15 @@ async fn persist_outcome(
         .execute(pool)
         .await?;
         if res.rows_affected() > 0 {
-            return Ok(true);
+            return Ok(Some("retry"));
         }
         // 0 行也可能是旧领取；普通失败分支保留相同保护，不能覆盖新执行。
     }
 
-    let status = if backoff_secs.is_some() {
-        "queued"
+    let (status, label) = if backoff_secs.is_some() {
+        ("queued", "retry")
     } else {
-        "failed"
+        ("failed", "failed")
     };
     let res = sqlx::query(
         "UPDATE jobs SET status = $3, last_error = $4,
@@ -564,7 +639,7 @@ async fn persist_outcome(
     .bind(completed_at)
     .execute(pool)
     .await?;
-    Ok(res.rows_affected() > 0)
+    Ok((res.rows_affected() > 0).then_some(label))
 }
 
 /// 集成测试的单次写回入口；worker 保存结果后由 persist_with_retry 写回。
@@ -579,7 +654,7 @@ async fn persist_with_retry(
     job: &Job,
     outcome: &JobOutcome,
     completed_at: DateTime<Utc>,
-) {
+) -> Option<&'static str> {
     let mut delay = Duration::from_secs(1);
     loop {
         if pool.is_closed() {
@@ -587,25 +662,25 @@ async fn persist_with_retry(
                 job_id = job.id,
                 "数据库连接池已关闭，未确认的任务留待启动回收"
             );
-            return;
+            return None;
         }
         let result = tokio::select! {
             _ = pool.close_event() => {
                 tracing::warn!(job_id = job.id, "数据库连接池已关闭，未确认的任务留待启动回收");
-                return;
+                return None;
             }
             result = persist_outcome(pool, job, outcome, completed_at) => result,
         };
         match result {
-            Ok(updated) => {
-                if !updated {
+            Ok(written) => {
+                if written.is_none() {
                     tracing::debug!(
                         job_id = job.id,
                         claimed_at = %job.locked_at,
                         "任务已结束或领取已失效，停止写回旧结果"
                     );
                 }
-                return;
+                return written;
             }
             Err(e) => {
                 tracing::error!(job_id = job.id, error = %e, retry_in_secs = delay.as_secs(), "任务状态写回失败，将重试同一结果");
@@ -626,15 +701,95 @@ async fn persist_with_retry(
 /// 的任务，所以 `worker_concurrency` 管的是其余一切，同时在跑的最多再多两个
 pub const NO_CHAT_LANE: usize = 2;
 
+/// 容器的内存，按编排器的口径：工作集对着它会被杀的上限
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryUse {
+    pub working_set_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Headroom {
+    pub max_connections: u32,
+    pub free_connections: u32,
+    pub memory: Option<MemoryUse>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    Connections { free: u32 },
+    Memory(MemoryUse),
+}
+
+/// 少于这么多空闲连接就不再认领：留给 API 与已在跑的任务
+const MIN_FREE_CONNECTIONS: u32 = 2;
+/// 暂停之后，空闲连接回到这么多才恢复：比暂停的线高一格，读数在线上来回时不会一停一起
+const RESUME_FREE_CONNECTIONS: u32 = 3;
+/// 工作集超过上限的这个百分比就不再认领
+const MAX_MEMORY_PERCENT: u128 = 85;
+/// 暂停之后，工作集降到上限的这个百分比以下才恢复
+const RESUME_MEMORY_PERCENT: u128 = 80;
+
+/// worker 还能不能再认领一个任务。`paused` 时用恢复的那两条线（更严），不然用暂停的线。
+/// 监听通知的那个连接一直占着池子里的一个，所以要求的空闲数最多是池子大小减一：
+/// 两个连接的池子里有一个空闲就够，不然永远认领不了。不知道内存上限（`None`）就不设内存这一道闸
+pub fn may_claim(paused: bool, headroom: Headroom) -> Result<(), PauseReason> {
+    let (free_needed, memory_percent) = match paused {
+        false => (MIN_FREE_CONNECTIONS, MAX_MEMORY_PERCENT),
+        true => (RESUME_FREE_CONNECTIONS, RESUME_MEMORY_PERCENT),
+    };
+    if headroom.free_connections < free_needed.min(headroom.max_connections.saturating_sub(1)) {
+        return Err(PauseReason::Connections {
+            free: headroom.free_connections,
+        });
+    }
+    match headroom.memory {
+        Some(memory)
+            if memory.limit_bytes > 0
+                && u128::from(memory.working_set_bytes) * 100
+                    > u128::from(memory.limit_bytes) * memory_percent =>
+        {
+            Err(PauseReason::Memory(memory))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 内存紧张时，手上一个任务都没有的 worker 照样认领一个：内存被别处占着，等下去永远等不到，队列就冻住了
+fn pause_for(shortage: Option<PauseReason>, jobs_running: usize) -> Option<PauseReason> {
+    match shortage {
+        Some(PauseReason::Memory(_)) if jobs_running == 0 => None,
+        other => other,
+    }
+}
+
+/// 池子还能再给出的连接：空闲的，加上还没开出来的
+pub fn free_connections(pool: &PgPool) -> u32 {
+    pool.options()
+        .get_max_connections()
+        .saturating_sub(pool.size())
+        .saturating_add(pool.num_idle() as u32)
+}
+
 /// worker 调度循环：运行中任务数低于目标并发就继续认领（有活立即续派），
 /// 空闲时等入队通知、2s 轮询兜底（#517）；每个任务在独立 tokio task 中执行，长抽取不再阻塞同步。
 /// 常规名额满了，还有 [`NO_CHAT_LANE`] 个名额只认领不调对话模型的任务。
+/// 每次认领之前 [`may_claim`] 看空闲连接与内存：任一不足就暂停，常规名额与保留通道一视同仁；`memory_use` 由调用方注入（读 cgroup 的是服务端）。
 /// `concurrency` 每轮热读——系统设置里改并发数即时生效。
 /// 任务分发逻辑由调用方以 handler 注入（store 不依赖上层 crate）。
-pub async fn run_worker<F, Fut>(pool: PgPool, concurrency: Arc<AtomicUsize>, handler: F)
-where
+/// `on_outcome` 拿到每个任务实际写回的结果标签（"ok"、"retry"、"failed"，以写回数据库的为准，
+/// 处理器 panic 也算在内）和处理器跑了多久；领取失效或任务已结束、什么都没写时不调用。
+pub async fn run_worker<M, F, Fut, O>(
+    pool: PgPool,
+    concurrency: Arc<AtomicUsize>,
+    memory_use: M,
+    handler: F,
+    on_outcome: O,
+) where
+    M: Fn() -> Option<MemoryUse> + Send + 'static,
     F: Fn(Job) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    O: Fn(&Job, &'static str, Duration) + Clone + Send + Sync + 'static,
 {
     let running = Arc::new(AtomicUsize::new(0));
     let in_lane = Arc::new(AtomicUsize::new(0));
@@ -661,9 +816,38 @@ where
         "jobs worker 已启动"
     );
     let mut listener = listen_for_jobs(&pool).await;
+    let mut paused = false;
     loop {
         if pool.is_closed() {
             return;
+        }
+        let shortage = may_claim(
+            paused,
+            Headroom {
+                max_connections: pool.options().get_max_connections(),
+                free_connections: free_connections(&pool),
+                memory: memory_use(),
+            },
+        )
+        .err();
+        // 一次暂停只在开头与结尾各记一行，不是每跳过一次认领就记
+        match (paused, shortage) {
+            (false, Some(PauseReason::Connections { free })) => {
+                tracing::warn!(free, "任务认领暂停：空闲数据库连接太少")
+            }
+            (false, Some(PauseReason::Memory(memory))) => tracing::warn!(
+                working_set_bytes = memory.working_set_bytes,
+                limit_bytes = memory.limit_bytes,
+                "任务认领暂停：内存接近上限（手上没有任务时仍会认领一个）"
+            ),
+            (true, None) => tracing::info!("任务认领恢复"),
+            _ => {}
+        }
+        paused = shortage.is_some();
+        let jobs_running = running.load(Ordering::Relaxed) + in_lane.load(Ordering::Relaxed);
+        if pause_for(shortage, jobs_running).is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
         }
         let cap = concurrency.load(Ordering::Relaxed).max(1);
         // 常规名额满了就只往保留通道里认领，通道也满了才歇
@@ -679,6 +863,7 @@ where
                 running.fetch_add(1, Ordering::Relaxed);
                 let pool = pool.clone();
                 let handler = handler.clone();
+                let on_outcome = on_outcome.clone();
                 tokio::spawn(async move {
                     // **处理器 panic 也要收尸。** 直接 `handler(job).await` 的话，
                     // panic 会把这个 spawn 出来的 future 一起掀掉：`mark_failed`
@@ -690,6 +875,7 @@ where
                         let (handler, job) = (handler.clone(), job.clone());
                         tokio::spawn(async move { handler(job).await })
                     };
+                    let dispatch_started = std::time::Instant::now();
                     let result = match inner.await {
                         Ok(r) => r,
                         Err(join) => {
@@ -697,14 +883,16 @@ where
                         }
                     };
                     let completed_at = Utc::now();
-                    let outcome = match result {
-                        Ok(()) => JobOutcome::Done,
-                        Err(e) => {
-                            tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
-                            JobOutcome::failed(&job, &e)
-                        }
-                    };
-                    persist_with_retry(&pool, &job, &outcome, completed_at).await;
+                    if let Err(e) = &result {
+                        tracing::warn!(job_id = job.id, kind = %job.kind, error = %e, "任务执行失败");
+                    }
+                    let outcome = JobOutcome::of(&job, &result);
+                    let elapsed = dispatch_started.elapsed();
+                    if let Some(label) =
+                        persist_with_retry(&pool, &job, &outcome, completed_at).await
+                    {
+                        on_outcome(&job, label, elapsed);
+                    }
                     running.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -728,6 +916,10 @@ mod writeback_tests;
 #[cfg(test)]
 #[path = "jobs_claim_tests.rs"]
 mod claim_tests;
+
+#[cfg(test)]
+#[path = "jobs_headroom_tests.rs"]
+mod headroom_tests;
 
 #[cfg(test)]
 mod tests {

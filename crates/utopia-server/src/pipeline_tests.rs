@@ -1486,3 +1486,47 @@ async fn a_memory_that_cannot_be_embedded_does_not_hold_back_the_others() -> any
     assert_eq!(embedded, vec![true, false, true, true, true]);
     f.cleanup().await
 }
+
+/// #1514：同一个提议人的两条记忆只排一份抽取；换了提议人，审核记到谁头上不能变，各排各的
+#[tokio::test]
+async fn a_memory_extraction_folds_only_for_the_same_proposer() -> anyhow::Result<()> {
+    let Some(f) = fixture(FakeEmbed::new(Duration::ZERO)).await? else {
+        return Ok(());
+    };
+    utopia_store::settings::upsert(
+        &f.pool,
+        f.ws,
+        Some("http://chat.invalid"),
+        None,
+        Some("fake-chat"),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let doc = f.document_with_chunks(1).await?;
+    let (alice, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    for user_id in [alice, alice, bob] {
+        let proposer = Proposer {
+            user_id: Some(user_id),
+            token_id: None,
+        };
+        super::memory_ingest(&f.state, doc, proposer).await?;
+    }
+    let proposers: Vec<String> = sqlx::query_scalar(
+        "SELECT payload->>'proposed_by' FROM jobs
+          WHERE kind = 'extract_document' AND payload->>'document_id' = $1 ORDER BY id",
+    )
+    .bind(doc.to_string())
+    .fetch_all(&f.pool)
+    .await?;
+    sqlx::query(
+        "DELETE FROM jobs WHERE kind = 'extract_document' AND payload->>'document_id' = $1",
+    )
+    .bind(doc.to_string())
+    .execute(&f.pool)
+    .await?;
+    assert_eq!(proposers, vec![alice.to_string(), bob.to_string()]);
+    f.cleanup().await
+}
