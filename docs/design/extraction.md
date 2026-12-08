@@ -64,6 +64,17 @@ not faster, it is only honest about what silence means. A stream that ends witho
 the statements it lost would go unmentioned. A chunk that still cannot be extracted is a drop row
 (`chunk_unextracted`), so the gap survives the document being marked done.
 
+**When the worker holds back** [#1537]. Before every claim the job worker checks that the pool has
+at least two free connections and that the container's working set (cgroup v2 `memory.current`
+minus `inactive_file`) is at most 85% of its limit; if either is short it waits, for the regular
+slots and the reserved lane alike, and logs once when the pause starts and once when it ends. It
+resumes only at three free connections and 80%, so a reading that hovers at a limit does not log a
+pause and a resume on every crossing. The listener for job notifications holds one connection for
+good, so the worker never asks for more than the pool size minus one: in a pool of two, one free
+connection is enough. The numbers are constants, not settings. No cgroup file, or a limit of `max`, means no memory check. A
+worker with nothing running still claims one job when only memory is short, so the queue cannot
+freeze while something else holds the memory. `GET /admin/deployment` shows the numbers as `headroom`.
+
 **What a reasoning cap costs.** Thinking is where the time goes: on a dense 1,310-character passage
 the model spends 33,000 reasoning tokens and 1,500 on the answer. Of the ways to ask for less, this
 endpoint honours `reasoning_effort`, whose low setting halves the thinking (15.5k and 16.5k
@@ -154,6 +165,20 @@ nor recalled by name, so a re-extraction adds no second copy of them or of their
 a chunk of origin `described` keeps its confidence ceiling
 [0040]. Until alignment, a base holds open
 statements and no typed facts, so timelines, conflicts and signature queues stay empty.
+
+**One queued extraction per document** [#1514]. A document waits for at most one untouched
+`extract_document` job per proposer. Extraction reads the document's chunks when it runs, so a
+second push, memory write or Extract that arrives while one is still queued would read what the
+first reads and is folded into it. The fold is an `ON CONFLICT ... DO UPDATE`, so it locks the
+queued job until the caller commits and a worker skips it meanwhile; a job a worker already claimed
+has left the index, and the enqueue queues a new one. The rule is a unique index on the document,
+`proposed_by` and `proposed_token` over queued jobs with no attempts. A proposer is part of the key
+because a re-extraction with a different proposer is a different request. A job that has failed once
+is not folded into: it carries a backoff and spent attempts, and a new version should not inherit
+them. Manual and bulk Extract delete the queued jobs of their documents and insert theirs, and a
+push that commits between the two wins the slot. A failed job whose twin is already queued, or whose
+older failed twin is also being requeued, stays failed on a requeue; a push that queues the twin
+while the requeue runs makes the requeue start over rather than roll back.
 
 **Memory documents** take the same path; their statements wait in `pending_facts` with phrase,
 qualifiers, time words and quote span, and a nod writes an open statement [0015, #735].

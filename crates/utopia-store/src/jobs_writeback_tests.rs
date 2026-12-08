@@ -161,7 +161,10 @@ async fn an_old_claim_cannot_overwrite_any_new_running_result() -> anyhow::Resul
             JobOutcome::failed(&job, &ordinary),
             JobOutcome::failed(&job, &deferred),
         ] {
-            assert!(!persist_outcome(&pool, &job, &outcome, completed_at).await?);
+            assert_eq!(
+                persist_outcome(&pool, &job, &outcome, completed_at).await?,
+                None
+            );
             assert_eq!(state(&pool, job.id).await?, new_execution);
         }
         remove(&pool, job.id).await?;
@@ -181,17 +184,20 @@ async fn a_repeated_ack_preserves_the_first_writeback() -> anyhow::Result<()> {
     let ordinary =
         anyhow::anyhow!("provider detail: request rejected").context("outer request context");
 
-    for (error, starts_deferral) in [
-        (None, false),
-        (Some(&ordinary), false),
-        (Some(&deferred), true),
+    for (error, starts_deferral, written) in [
+        (None, false, "ok"),
+        (Some(&ordinary), false, "retry"),
+        (Some(&deferred), true, "retry"),
     ] {
         let job = running_job(&pool, 2).await?;
         let outcome = match error {
             Some(error) => JobOutcome::failed(&job, error),
             None => JobOutcome::Done,
         };
-        assert!(persist_outcome(&pool, &job, &outcome, completed_at).await?);
+        assert_eq!(
+            persist_outcome(&pool, &job, &outcome, completed_at).await?,
+            Some(written)
+        );
         let first_ack = state(&pool, job.id).await?;
         if starts_deferral {
             let since: DateTime<Utc> = sqlx::query_scalar("SELECT $1::text::timestamptz")
@@ -207,7 +213,7 @@ async fn a_repeated_ack_preserves_the_first_writeback() -> anyhow::Result<()> {
             completed_at + chrono::Duration::hours(1),
         )
         .await?;
-        assert!(!duplicate_ack);
+        assert_eq!(duplicate_ack, None);
         assert_eq!(state(&pool, job.id).await?, first_ack);
         remove(&pool, job.id).await?;
     }
@@ -236,7 +242,10 @@ async fn deferred_window_uses_completion_time_and_current_database_payload() -> 
             .execute(&pool)
             .await?;
         let outcome = JobOutcome::failed(&job, &error);
-        assert!(persist_outcome(&pool, &job, &outcome, completed_at).await?);
+        assert_eq!(
+            persist_outcome(&pool, &job, &outcome, completed_at).await?,
+            Some("retry")
+        );
         let written = state(&pool, job.id).await?;
         assert_eq!(written.status, "queued");
         assert_eq!(written.payload, payload);

@@ -23,6 +23,7 @@ mod live;
 mod llm_util;
 mod mapping_index;
 mod mappings;
+mod memory_use;
 #[cfg(test)]
 mod namesake_scripted_cases;
 mod notion;
@@ -144,6 +145,8 @@ async fn main() -> anyhow::Result<()> {
         let queue_snapshot = telemetry::QueueSnapshot::default();
         telemetry::observe_queue_size(&telemetry.meter(), &queue_snapshot);
         telemetry::observe_oldest_wait(&telemetry.meter(), &queue_snapshot, chrono::Utc::now);
+        let model_calls = telemetry::ModelCallMetrics::new(&telemetry.meter());
+        utopia_llm::set_call_hook(move |call| telemetry::record_model_call(&model_calls, call));
         let queue_pool = pool.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -222,9 +225,13 @@ async fn main() -> anyhow::Result<()> {
 
     // 任务分发：新任务类型在这里注册
     let worker_state = state.clone();
+    let job_metrics = telemetry
+        .as_ref()
+        .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
     tokio::spawn(utopia_store::jobs::run_worker(
         pool,
         state.worker_concurrency.clone(),
+        memory_use::read,
         move |job| {
             let st = worker_state.clone();
             async move {
@@ -243,6 +250,18 @@ async fn main() -> anyhow::Result<()> {
                     alerting::observe_job_failure(&st, &job, e).await;
                 }
                 result
+            }
+        },
+        move |job, outcome, duration| {
+            if let Some(metrics) = &job_metrics {
+                telemetry::record_job_outcome(
+                    metrics,
+                    &telemetry::JobOutcome {
+                        kind: &job.kind,
+                        outcome,
+                        duration,
+                    },
+                );
             }
         },
     ));

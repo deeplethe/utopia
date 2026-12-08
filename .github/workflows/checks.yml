@@ -187,3 +187,42 @@ jobs:
         run: node --test ../scripts/bench/lib.test.mjs
       - name: Build (含类型检查)
         run: pnpm build
+
+  # Helm chart 由社区维护：lint 并渲染两种数据库模式、用 kubeconform 校验，并核对 appVersion 与 compose 的镜像默认标签
+  chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: appVersion matches docker-compose.yml
+        run: ./scripts/check_chart_version.sh
+      - name: Helm lint
+        run: |
+          helm lint deploy/chart --set database.url=postgres://utopia@db:5432/utopia
+          helm lint deploy/chart --set database.mode=cloudnativepg
+      # helm lint 只把缺失的 required 值当提示，这里确认没配数据库时渲染真的失败
+      - name: Render without settings fails
+        run: |
+          if out=$(helm template utopia deploy/chart 2>&1); then
+            echo "::error::helm template succeeded without database settings"
+            exit 1
+          fi
+          grep -F "database.url or database.existingSecret is required" <<<"$out"
+      - name: Install kubeconform
+        run: |
+          curl -sSfLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tar.gz" | sha256sum -c
+          sudo tar -xzf kubeconform.tar.gz -C /usr/local/bin kubeconform
+      # CloudNativePG 的 Cluster 用 datreeio/CRDs-catalog 固定提交里的 schema 校验
+      - name: Render and validate
+        run: |
+          set -o pipefail
+          crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          for settings in \
+            "database.url=postgres://utopia@db:5432/utopia" \
+            "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,ingress.enabled=true,ingress.tlsSecretName=utopia-tls" \
+            "database.mode=cloudnativepg" \
+            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role"; do
+            helm template utopia deploy/chart --set "$settings" \
+              | kubeconform -strict -summary -schema-location default -schema-location "$crds"
+          done

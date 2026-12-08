@@ -164,11 +164,14 @@ async fn says_lines_as(pool: &PgPool, fact: Uuid, lines: &str) -> anyhow::Result
 
 async fn evidence(pool: &PgPool, fact: Uuid, chunks: &[Uuid]) -> anyhow::Result<()> {
     for chunk in chunks {
-        sqlx::query("INSERT INTO fact_evidence (fact_id, chunk_id) VALUES ($1, $2)")
-            .bind(fact)
-            .bind(chunk)
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO fact_evidence (fact_id, chunk_id, document_id)
+             SELECT $1, id, document_id FROM chunks WHERE id = $2",
+        )
+        .bind(fact)
+        .bind(chunk)
+        .execute(pool)
+        .await?;
     }
     Ok(())
 }

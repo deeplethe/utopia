@@ -1,0 +1,7 @@
+apiVersion: v2
+name: utopia
+description: Utopia, the bitemporal knowledge graph, as one replica with its own data volume
+type: application
+version: 0.1.0
+# Kept equal to the image default in docker-compose.yml; CI checks it.
+appVersion: "0.1.0-rc9"

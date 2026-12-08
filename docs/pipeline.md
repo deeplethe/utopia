@@ -154,7 +154,7 @@ Four runs over the first six stories of *The Adventures of Sherlock Holmes* (`sc
 
 No facts are lost, but **entities that belong together can stay apart**. Two known gaps:
 
-- Two names that neither contain each other nor share an alias as a bridge (`启明 X7 加速卡` vs `启明 X7 推理加速卡`). Trigram similarity would cover this, but `CREATE EXTENSION pg_trgm` needs superuser and this repository connects with a restricted role.
+- Two names that neither contain each other nor share an alias as a bridge (`启明 X7 加速卡` vs `启明 X7 推理加速卡`). Trigram similarity would cover this. `pg_trgm` is a trusted extension, so the database owner can install it without superuser, and migration 0130 already does; this recall just does not use similarity yet.
 - Containment recall is capped at 4 pairs per run. A generic name may be contained by dozens of entities, and admitting them all would flood the queue.
 
 A merge itself is **reversible**: `entity_merges` records everything as it was, and `revert_merge` restores it.
