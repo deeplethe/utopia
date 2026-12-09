@@ -107,12 +107,9 @@ async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Resu
     .bind(ws)
     .execute(&pool)
     .await?;
-    let mine = utopia_store::jobs::enqueue(
-        &pool,
-        "align_phrases",
-        serde_json::json!({"kb_id": kb}),
-    )
-    .await?;
+    let mine =
+        utopia_store::jobs::enqueue(&pool, "align_phrases", serde_json::json!({"kb_id": kb}))
+            .await?;
     let theirs = utopia_store::jobs::enqueue(
         &pool,
         "align_phrases",
