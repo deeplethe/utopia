@@ -41,6 +41,7 @@ import {
   type UniquenessCandidate,
 } from "../api";
 import { OntologyTables, treeParent } from "./ontologyTables";
+import { normalizeLabel } from "./normalizeLabel";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { toast } from "../toast";
@@ -2357,8 +2358,6 @@ function MissesPanel({
     );
   // 任务18：label 轻归一化（去空格、全角括号转半角）后精确匹配，查出已有同名条目。
   // 不做语义近似——那是短语对齐的向量归并职责，这里只挡"一字不差"的重复
-  const normalizeLabel = (s: string) =>
-    s.replace(/\s+/g, "").replace(/（/g, "(").replace(/）/g, ")");
   // 同名检查要对照本体当前的类与属性（关系表里 attribute 也在一起），单独拉一份
   const ontologyForDup = useQuery({
     queryKey: ["ontology", kbId],
