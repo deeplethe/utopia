@@ -1144,6 +1144,17 @@ pub async fn delete(
     if hit.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    // 排着的抽取任务直接停下：文档已删，认领后也只会空转到结束，白占 worker 名额。
+    // 跑着的不动——worker 手里那份到下一个 chunk 才发现文档没了，自己会结束，
+    // 这里改了行也停不住它。用 failed 而不是 DELETE：失败任务留痕、看得见停因
+    sqlx::query(
+        "UPDATE jobs SET status = 'failed', last_error = 'document deleted', updated_at = now()
+          WHERE kind = 'extract_document' AND payload->>'document_id' = $1
+            AND status = 'queued'",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
     let chunks: Vec<(Uuid,)> = sqlx::query_as(
         "UPDATE chunks SET superseded_at = now()
           WHERE document_id = $1 AND superseded_at IS NULL RETURNING id",
@@ -1372,6 +1383,27 @@ async fn restore_tx(
     .await?;
     if hit.rows_affected() == 0 {
         return Err(AppError::Conflict("Document is not deleted".into()));
+    }
+    // 删除时被停下的抽取，恢复后要重新排上：不然文档停在 queued/extracting、
+    // 任务却已 failed，再也没有人抽它。别的状态（没有抽取、抽完了）不凭空排一份
+    let graph_status: Option<String> =
+        sqlx::query_scalar("SELECT graph_status FROM documents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+    if matches!(graph_status.as_deref(), Some("queued" | "extracting")) {
+        sqlx::query(
+            "UPDATE documents SET graph_status = 'queued', graph_error = NULL, updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        crate::jobs::enqueue_extraction_tx(
+            tx,
+            serde_json::json!({ "document_id": id, "proposed_by": null, "proposed_token": null }),
+        )
+        .await?;
     }
     sqlx::query("UPDATE chunks SET superseded_at = NULL WHERE id = ANY($1)")
         .bind(&chunk_ids)
