@@ -43,6 +43,7 @@ Only after you have answered every fact may you add facts the document states pl
 Do not add a fact whose subject or object is not named in the document.\n\
 Every retract, revise and add must quote the document's own words: one contiguous span, verbatim. Never quote words that are not in the document. \
 Prefer keeping a fact over retracting it when the document supports it; removing a correct fact costs more than leaving a doubtful one.\n\
+Write each reason in {LANGUAGE}; do not translate quotes, entity names, ontology keys or JSON action names.\n\
 Answer with JSON only, no prose:\n\
 {\"a\":[[id,\"keep\"],[id,\"retract\",reason,quote],[id,\"revise\",{\"property\":key|null,\"object\":text|null},reason,quote],\
 [null,\"add\",{\"subject\":name,\"property\":key,\"object\":name_or_value},reason,quote]]}";
@@ -91,7 +92,13 @@ pub fn build_errata_messages(
     document: &str,
     properties: &[ErrataProperty<'_>],
     facts: &[ErrataFact<'_>],
+    ontology_lang: &str,
 ) -> Vec<ChatMessage> {
+    let language = if ontology_lang == "zh" {
+        "Chinese"
+    } else {
+        "English"
+    };
     let props = properties
         .iter()
         .map(property_line)
@@ -105,7 +112,7 @@ pub fn build_errata_messages(
     vec![
         ChatMessage {
             role: "system".into(),
-            content: ERRATA_SYSTEM.to_string(),
+            content: ERRATA_SYSTEM.replace("{LANGUAGE}", language),
         },
         ChatMessage {
             role: "user".into(),
@@ -346,9 +353,15 @@ mod tests {
             ranges: vec!["place"],
             datatype: None,
         }];
-        let m = build_errata_messages("Acme is based in London.", &props, &facts());
+        let prompt =
+            |lang| build_errata_messages("Acme is based in London.", &props, &facts(), lang);
+        let m = prompt("zh");
+        let en = prompt("en");
         assert_eq!(m.len(), 2);
         assert!(m[0].content.contains("JSON only"));
+        assert!(m[0].content.contains("reason in Chinese"));
+        assert!(en[0].content.contains("reason in English"));
+        assert_eq!(m[1].content, en[1].content);
         let u = &m[1].content;
         assert!(u.contains("DOCUMENT:\nAcme is based in London."));
         assert!(u.contains("- based_in (based in): where an organization is based [thing] subject: organization object: place"));

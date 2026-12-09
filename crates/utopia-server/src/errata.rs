@@ -83,7 +83,7 @@ pub async fn review(state: &AppState, kb_id: Uuid) -> anyhow::Result<()> {
     let mut failed = 0usize;
     let (mut applied, mut held) = (0usize, 0usize);
     for document_id in &due {
-        match review_document(state, &settings, &client, kb_id, *document_id, &glossary).await {
+        match review_document(state, &settings, &client, &kb, *document_id, &glossary).await {
             Ok(o) => {
                 applied += o.applied;
                 held += o.held;
@@ -127,10 +127,11 @@ pub async fn review_document(
     state: &AppState,
     settings: &utopia_core::models::LlmSettings,
     client: &utopia_llm::LlmClient,
-    kb_id: Uuid,
+    kb: &utopia_core::models::KnowledgeBase,
     document_id: Uuid,
     glossary: &[ErrataProperty<'_>],
 ) -> anyhow::Result<DocumentOutcome> {
+    let kb_id = kb.id;
     let pool = &state.pool;
     let all = errata::candidates(pool, kb_id, document_id).await?;
     let chosen = choose(&all);
@@ -179,7 +180,7 @@ pub async fn review_document(
                 quote: c.quote.as_deref(),
             })
             .collect();
-        let messages = build_errata_messages(document, glossary, &items);
+        let messages = build_errata_messages(document, glossary, &items, &kb.ontology_lang);
         outcome.requests += 1;
         let reply =
             match chat_retrying_rate_limits_at(state, settings, client, &messages, Some(0.0)).await
