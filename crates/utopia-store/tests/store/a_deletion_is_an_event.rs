@@ -430,3 +430,152 @@ async fn restoring_the_last_deleted_source_preserves_a_later_rejection() -> anyh
         .await?;
     result
 }
+
+/// Deleting a document stops its queued extraction job: a queued job would be
+/// claimed, walk every chunk, find the document gone, and idle to the end,
+/// holding a worker slot and gateway quota. Failing it here hands the slot back
+/// to live documents. A running job is left alone — the worker holding it finds
+/// the document gone at its next chunk and ends on its own.
+#[tokio::test]
+async fn deleting_a_document_stops_its_queued_extraction_job() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let run = async {
+        let a = document(&pool, &f, "a.md", "sha-a").await?;
+        // one queued, one running — only the queued one can be stopped
+        let queued: i64 = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, status)
+             VALUES ('extract_document', jsonb_build_object('document_id', $1::text), 'queued')
+             RETURNING id",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await?;
+        let running: i64 = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, status)
+             VALUES ('extract_document', jsonb_build_object('document_id', $1::text), 'running')
+             RETURNING id",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await?;
+        // another document's jobs stay untouched
+        let other: i64 = sqlx::query_scalar(
+            "INSERT INTO jobs (kind, payload, status)
+             VALUES ('extract_document', jsonb_build_object('document_id', '00000000-0000-0000-0000-000000000000'), 'queued')
+             RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        documents::delete(&pool, f.kb, a, Some(f.user)).await?;
+
+        let (status, err): (String, Option<String>) =
+            sqlx::query_as("SELECT status, last_error FROM jobs WHERE id = $1")
+                .bind(queued)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(status, "failed", "the queued job for the document stops");
+        assert_eq!(err.as_deref(), Some("document deleted"));
+        let held: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = $1")
+            .bind(running)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(held, "running", "the held job is left to the worker");
+        let untouched: String = sqlx::query_scalar("SELECT status FROM jobs WHERE id = $1")
+            .bind(other)
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(untouched, "queued", "another document's job is left alone");
+        anyhow::Ok(())
+    };
+    let result = run.await;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    result
+}
+
+/// Restoring a document re-queues the extraction its deletion stopped: without
+/// it the document sits at queued/extracting with its job failed, and nobody
+/// ever extracts it again. A document that was not being extracted gains
+/// nothing, so the restore leaves it alone.
+#[tokio::test]
+async fn restoring_a_document_requeues_its_stopped_extraction() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let f = seed(&pool).await?;
+    let run = async {
+        let a = document(&pool, &f, "a.md", "sha-a").await?;
+        // mid-extraction when deleted: the status says queued and one job waits
+        sqlx::query("UPDATE documents SET graph_status = 'queued' WHERE id = $1")
+            .bind(a)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO jobs (kind, payload, status)
+             VALUES ('extract_document', jsonb_build_object('document_id', $1::text), 'queued')",
+        )
+        .bind(a)
+        .execute(&pool)
+        .await?;
+
+        documents::delete(&pool, f.kb, a, Some(f.user)).await?;
+        let failed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+              WHERE kind = 'extract_document' AND payload->>'document_id' = $1::text
+                AND status = 'failed'",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(failed, 1, "the deletion stops the queued job");
+
+        documents::restore(&pool, f.kb, a).await?;
+        let (status,): (Option<String>,) =
+            sqlx::query_as("SELECT graph_status FROM documents WHERE id = $1")
+                .bind(a)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            status.as_deref(),
+            Some("queued"),
+            "the restore puts the document back in line"
+        );
+        // 一份新的抽取任务排上了。不限 attempts、也认 running：连着测试库的
+        // worker 可能在事务一提交就把任务领走，被领过不是没排
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM jobs
+              WHERE kind = 'extract_document' AND payload->>'document_id' = $1::text
+                AND status IN ('queued', 'running')",
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            queued, 1,
+            "a fresh extraction is queued for the restored document"
+        );
+        anyhow::Ok(())
+    };
+    let result = run.await;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id = $1")
+        .bind(f.kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id = $1")
+        .bind(f.org)
+        .execute(&pool)
+        .await?;
+    result
+}
