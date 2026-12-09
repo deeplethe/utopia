@@ -1254,6 +1254,30 @@ export interface OntologyRegressionCase {
   created_by_label: string | null;
 }
 
+/** 本体页实例溯源：一个实例的几条事实（紧凑行）。证据随行内嵌，见 [`Evidence`] */
+export interface InstanceFact {
+  id: string;
+  /** 主语实例的名字。关系/属性面板才填；类面板主语就是页面上的实例，为 null */
+  subject_name?: string | null;
+  /** out = 该实例为主语；in = 为宾语 */
+  direction: "out" | "in";
+  predicate_key: string | null;
+  predicate_label: string | null;
+  /** 对端实体；属性事实没有对端时为 null */
+  other_id: string | null;
+  other_name: string | null;
+  other_type: string | null;
+  /** 字面值宾语（属性事实）：{"value":…} 或 {"summary":…} */
+  object_value: Record<string, unknown> | null;
+  /** 读出来的区间（0022）：「此刻成立」按它判 */
+  holds_from: string | null;
+  holds_to: string | null;
+  confidence: number;
+  evidence_count: number;
+  /** 修正行：区间闭合来自引擎对账/人工裁决而非抽取原文 */
+  corrected: boolean;
+}
+
 export interface Evidence {
   /** 模型在这一块里实际用的谓词说法。本体外的谓词不落到关系上，界面显示的就是这里 */
   proposed_predicate: string | null;
@@ -2344,6 +2368,29 @@ export const api = {
       total: number;
     }>(
       `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/entities?page=${page}&per=${per}`,
+    ),
+  /** 实例列表 + 每实例前几条事实 + 各事实第一条有效证据（本体页实例溯源）。
+   *  一次请求带回一页——展开哪一行都不用再逐条拉 */
+  typeEntityEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
+    request<{
+      entities: {
+        id: string;
+        name: string;
+        fact_count: number;
+        facts: (InstanceFact & { evidence: Evidence | null })[];
+      }[];
+      total: number;
+    }>(
+      `/api/v1/kbs/${kbId}/ontology/entity-types/${typeId}/evidence?page=${page}&per=${per}`,
+    ),
+  /** 一条关系的实例页 + 各事实第一条有效证据（关系/属性面板实例溯源）。
+   *  属性与关系同表：关系返回主语→宾语对，属性返回主语→值 */
+  relationFactsEvidence: (kbId: string, typeId: string, page: number, per = 12) =>
+    request<{
+      facts: (InstanceFact & { evidence: Evidence | null })[];
+      total: number;
+    }>(
+      `/api/v1/kbs/${kbId}/ontology/relation-types/${typeId}/facts?page=${page}&per=${per}`,
     ),
   createRelationType: (kbId: string, body: Record<string, unknown>) =>
     request<{ id: string }>(`/api/v1/kbs/${kbId}/ontology/relation-types`, {

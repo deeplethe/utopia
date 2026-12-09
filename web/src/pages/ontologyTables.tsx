@@ -429,11 +429,13 @@ function AttributesTable({
   attributes,
   types,
   filter,
+  selectedId,
   onOpen,
 }: {
   attributes: RelationTypeView[];
   types: EntityTypeView[];
   filter: string;
+  selectedId: string | null;
   onOpen: (a: RelationTypeView) => void;
 }) {
   const [sort, setSort] = useState<Sort>(null);
@@ -477,7 +479,12 @@ function AttributesTable({
       </THead>
       <TBody>
         {paged.map((a) => (
-          <Tr key={a.id} interactive onClick={() => onOpen(a)}>
+          <Tr
+            key={a.id}
+            interactive
+            active={a.id === selectedId}
+            onClick={() => onOpen(a)}
+          >
             <Td className="truncate">{a.label}</Td>
             <Td className="text-small text-ink-2">
               {a.domains.length
@@ -652,6 +659,9 @@ export function OntologyTables({
             attributes={attributes}
             types={entityTypes}
             filter={filter}
+            selectedId={
+              selected?.kind === "relation" ? selected.id : null
+            }
             onOpen={onOpenAttribute}
           />
         )}
