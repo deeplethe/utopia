@@ -87,3 +87,54 @@ If TLS ends somewhere else, set `ingress.cookieSecure` to `true` or `false`
 yourself. Uploads go up to 100 MB, so the controller
 must allow request bodies that large. Other app settings, such as single
 sign-on, go in `extraEnv`, with the names from `.env.example`.
+
+## Network policies
+
+`networkPolicy.enabled=true` limits the server pod to the traffic listed in
+the values, and with CloudNativePG it also limits the database pods to the
+server, each other and the operator. The cluster needs a CNI that enforces
+`NetworkPolicy`, such as Calico or Cilium. Without one the policies are
+accepted and do nothing.
+
+Out of the box the server can only reach DNS (`kube-dns` in `kube-system`) and
+its database, and nothing can reach the server. You add the rest:
+
+- `networkPolicy.ingressFrom`: who may open the HTTP port, usually the
+  namespace of your ingress controller. `kubectl port-forward` keeps working
+  without it.
+- `networkPolicy.databaseTo` and `databasePort`: where your own Postgres is.
+  This one is required in external mode. With CloudNativePG the chart knows
+  the pods, and only `cloudnativepgOperatorNamespace` matters if the operator
+  is not in `cnpg-system`.
+- `networkPolicy.dnsTo`: add the node-local address (for example
+  `ipBlock: { cidr: 169.254.20.10/32 }`) if you run NodeLocal DNSCache.
+- `networkPolicy.extraEgress`: everything else the server calls, such as the
+  model and embedding APIs, sources like GitHub or Notion, and an OTLP
+  collector. Until you list them, those calls time out.
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+  databaseTo:
+    - ipBlock: { cidr: 10.0.0.5/32 }
+  extraEgress:
+    # Public HTTPS, without the private ranges.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+      ports:
+        - { protocol: TCP, port: 443 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: observability }
+      ports:
+        - { protocol: TCP, port: 4317 }
+```
+
+A plain `NetworkPolicy` matches addresses, not host names, so one API host
+cannot be singled out. Also leave out your cluster's pod and service ranges
+if they are outside the private ranges above.
