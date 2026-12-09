@@ -56,3 +56,26 @@ ingress:
   # Sets UTOPIA_COOKIE_SECURE. Empty: true when tlsSecretName is set.
   cookieSecure: ""
   annotations: {}
+
+# Needs a CNI that enforces NetworkPolicy. When on, the server pod only talks
+# to what is listed here.
+networkPolicy:
+  enabled: false
+  # Who may reach the HTTP port, as NetworkPolicyPeer entries. Empty: nobody.
+  ingressFrom: []
+  #  - namespaceSelector:
+  #      matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+  dnsTo:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: kube-system }
+      podSelector:
+        matchLabels: { k8s-app: kube-dns }
+  # external mode: where your Postgres is, as NetworkPolicyPeer entries.
+  databaseTo: []
+  #  - ipBlock: { cidr: 10.0.0.5/32 }
+  databasePort: 5432
+  # cloudnativepg mode: the namespace the operator runs in.
+  cloudnativepgOperatorNamespace: cnpg-system
+  # Everything else the server calls (model and embedding APIs, sources, an
+  # OTLP collector), as NetworkPolicyEgressRule entries.
+  extraEgress: []

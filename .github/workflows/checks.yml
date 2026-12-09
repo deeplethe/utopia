@@ -208,6 +208,13 @@ jobs:
             exit 1
           fi
           grep -F "database.url or database.existingSecret is required" <<<"$out"
+      - name: Render with network policies but no database peer fails
+        run: |
+          if out=$(helm template utopia deploy/chart --set database.url=postgres://utopia@db:5432/utopia,networkPolicy.enabled=true 2>&1); then
+            echo "::error::helm template succeeded without networkPolicy.databaseTo"
+            exit 1
+          fi
+          grep -F "networkPolicy.databaseTo is required with database.mode=external" <<<"$out"
       - name: Install kubeconform
         run: |
           curl -sSfLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
@@ -222,7 +229,9 @@ jobs:
             "database.url=postgres://utopia@db:5432/utopia" \
             "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,ingress.enabled=true,ingress.tlsSecretName=utopia-tls" \
             "database.mode=cloudnativepg" \
-            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role"; do
+            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role" \
+            "database.url=postgres://utopia@db:5432/utopia,networkPolicy.enabled=true,networkPolicy.databaseTo[0].ipBlock.cidr=10.0.0.5/32" \
+            "database.mode=cloudnativepg,networkPolicy.enabled=true,networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=ingress-nginx,networkPolicy.extraEgress[0].to[0].ipBlock.cidr=0.0.0.0/0,networkPolicy.extraEgress[0].ports[0].port=443"; do
             helm template utopia deploy/chart --set "$settings" \
               | kubeconform -strict -summary -schema-location default -schema-location "$crds"
           done
