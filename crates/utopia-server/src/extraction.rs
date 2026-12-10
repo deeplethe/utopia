@@ -179,22 +179,9 @@ pub async fn extract_document(
     document_id: Uuid,
     proposer: Proposer,
 ) -> anyhow::Result<()> {
-    match run(state, document_id, proposer).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // 原因随状态落库：只进日志的错误等于没有错误
-            let _ = utopia_store::documents::set_graph_failed(
-                &state.pool,
-                document_id,
-                &format!("{e:#}"),
-            )
-            .await;
-            if let Ok(doc) = utopia_store::documents::get(&state.pool, document_id).await {
-                state.emit_document(doc.kb_id, document_id);
-            }
-            Err(e)
-        }
-    }
+    // 失败的状态与原因不在这里落库：还试不试由任务队列决定，文档跟着那个决定写
+    // （`jobs::persist_outcome`，#1581），通知页面的是 worker 的 `on_outcome`
+    run(state, document_id, proposer).await
 }
 
 /// Resolve without the document's name cache. Handles use this path so two identities claimed
