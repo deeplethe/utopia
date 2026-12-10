@@ -638,3 +638,66 @@ async fn an_imported_property_keeps_the_temporal_it_declares() -> anyhow::Result
     f.cleanup().await?;
     result
 }
+
+/// 我们自己的导出能导进一个空库（#1592、#1593）。页面上建的类、关系、属性导出时铸成
+/// `urn:utopia:kb:{kb}:class:{key}` 这种 URN；导入从前只按 `#`、`/` 取局部名，整条 URN
+/// 截到 40 个字符，每个 key 都一样，第一条之后全成了「key 已被占用」。单值属性导出写
+/// `owl:FunctionalProperty`，导入从前一律建成非单值
+#[tokio::test]
+async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("round trip").await?;
+        let token = f.token(f.admin, "write", None).await;
+        // 另一个库导出的样子：前缀是那个库的 URN
+        let ttl = "@prefix mes: <urn:utopia:kb:00000000-0000-0000-0000-000000000001:> .\n\
+                   @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                   @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                   @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                   mes:class:rt_concept a owl:Class ; rdfs:label \"concept\" .\n\
+                   mes:class:rt_domain a owl:Class ; rdfs:label \"domain\" .\n\
+                   mes:class:rt_function a owl:Class ; rdfs:label \"function\" .\n\
+                   mes:relation:rt_part_of a owl:ObjectProperty ; rdfs:label \"part of\" ;\n\
+                       rdfs:domain mes:class:rt_function ; rdfs:range mes:class:rt_domain .\n\
+                   mes:relation:rt_description a owl:DatatypeProperty, owl:FunctionalProperty ;\n\
+                       rdfs:label \"description\" ; rdfs:domain mes:class:rt_concept ;\n\
+                       rdfs:range xsd:string .\n\
+                   mes:relation:rt_note a owl:DatatypeProperty ; rdfs:label \"note\" ;\n\
+                       rdfs:domain mes:class:rt_concept ; rdfs:range xsd:string .\n";
+        let (status, body) = f.import_turtle(kb, &token, ttl).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+
+        let classes: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM entity_types WHERE kb_id = $1 AND key LIKE 'rt\\_%' ORDER BY key",
+        )
+        .bind(kb)
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            classes == ["rt_concept", "rt_domain", "rt_function"],
+            "every class keeps the key its URN ends in: {classes:?} {body}"
+        );
+        let properties: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT key, kind, functional FROM relation_types
+              WHERE kb_id = $1 AND key LIKE 'rt\\_%' ORDER BY key",
+        )
+        .bind(kb)
+        .fetch_all(&f.pool)
+        .await?;
+        anyhow::ensure!(
+            properties
+                == [
+                    ("rt_description".to_string(), "attribute".to_string(), true),
+                    ("rt_note".to_string(), "attribute".to_string(), false),
+                    ("rt_part_of".to_string(), "relation".to_string(), false),
+                ],
+            "properties keep their keys, and a functional attribute stays functional: {properties:?}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}

@@ -2662,11 +2662,6 @@ function ImportPanel({
                 <PlanRow
                   label={S.ontology.importAttributes}
                   items={plan.attributes}
-                  note={
-                    plan.attributes.length > 0
-                      ? S.ontology.importAttributesLater
-                      : undefined
-                  }
                 />
               </div>
 

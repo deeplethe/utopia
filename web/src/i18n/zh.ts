@@ -1583,9 +1583,7 @@ export const zh: Strings = {
     importClasses: "类",
     importRelations: "关系",
     importAttributes: "属性",
-    importAttributesLater:
-      "已解析，但尚未建立——属性需要挂在某个类上，那一步在下一版落地。",
-    warnFunctional: (n: number) => `${n} 个关系自称是函数性的`,
+    warnFunctional: (n: number) => `${n} 个关系或属性自称是函数性的`,
     warnFunctionalBody:
       "函数性关系同一时刻只能有一个值，所以一条新事实会自动闭合上一条。当词汇表声称的唯一性你的数据并不遵守时，结果就是一队冲突。导入后请去核对它们。",
     warnNoDescription: (n: number) => `${n} 个类没有描述`,

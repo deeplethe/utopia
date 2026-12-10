@@ -332,7 +332,12 @@ pub async fn plan(
         format: format!("{format:?}").to_lowercase(),
         triples: proj.triples,
         classes_without_description: classes.iter().filter(|c| !c.has_description).count(),
-        functional_relations: relations.iter().filter(|r| r.functional).count(),
+        // 单值属性也会闭合上一个值，一起数进这条警告（#1593）
+        functional_relations: relations
+            .iter()
+            .chain(attributes.iter())
+            .filter(|r| r.functional)
+            .count(),
         classes,
         relations,
         attributes,
@@ -714,9 +719,10 @@ pub async fn apply(
             iri: p.iri.clone(),
             kind: "attribute",
             datatype: Some(dt.to_string()),
-            // 属性不参与时态闭合，也不参与一致性检查：那几类判定都是关于
-            // **实体之间**的边,而属性的宾语是字面值
-            functional: false,
+            // 单值照词汇表的声明写（#1593）：页面上属性可以设成「单值——新值会闭合上一个」，
+            // 导出也写 owl:FunctionalProperty，导入从前一律写 false，往返一次就丢了。
+            // 其余公理是关于**实体之间**的边，属性的宾语是字面值，仍不写
+            functional: p.functional,
             inverse_functional: false,
             transitive: false,
             symmetric: false,

@@ -813,9 +813,14 @@ fn pick_lang(vals: Option<&Vec<(String, Option<String>)>>) -> Option<String> {
         .map(|(v, _)| v.clone())
 }
 
-/// IRI 的局部名：最后一个 `#` 或 `/` 之后的部分。
+/// IRI 的局部名：最后一个 `#`、`/` 或 `:` 之后的部分。
+///
+/// `:` 是为 URN 加的：我们自己的导出把页面上建的类铸成
+/// `urn:utopia:kb:{kb}:class:{key}`，里面没有 `#` 也没有 `/`。只按那两个切，整条 URN
+/// 都成了局部名，截到 40 个字符后每个 key 都是同一个 `urn_utopia_kb_…` 前缀，
+/// 导出的文件再导进空库就全撞了（#1592）。http IRI 的 `:` 都在最后一个 `/` 之前，不受影响
 pub fn local_name(iri: &str) -> &str {
-    iri.rsplit(['#', '/']).next().unwrap_or(iri)
+    iri.rsplit(['#', '/', ':']).next().unwrap_or(iri)
 }
 
 /// 局部名是不是**纯编号**——`BFO_0000144`、`CHEBI_15377`、`GO_0008150` 这种。
@@ -1239,6 +1244,20 @@ mod tests {
         assert_eq!(key_from_iri("http://x/hr#hasEmployee"), "has_employee");
         assert_eq!(key_from_iri("http://x/ns/Person"), "person");
         assert_eq!(key_from_iri("http://x#HTTP_Server"), "http_server");
+    }
+
+    /// 我们自己导出的 URN 取最后一段（#1592）：从前整条 URN 都是局部名，
+    /// 截到 40 个字符后每个类、关系、属性的 key 都一样
+    #[test]
+    fn a_urn_takes_its_key_from_the_last_segment() {
+        let kb = "urn:utopia:kb:01a06dc4-f40a-7013-b09f-1b499e2e7441";
+        assert_eq!(key_from_iri(&format!("{kb}:class:concept")), "concept");
+        assert_eq!(key_from_iri(&format!("{kb}:class:work_item")), "work_item");
+        assert_eq!(
+            key_from_iri(&format!("{kb}:relation:belongs_to")),
+            "belongs_to"
+        );
+        assert_eq!(local_name(&format!("{kb}:class:domain")), "domain");
     }
 
     /// 编号式 IRI 的 key 改从 label 来（#324）。这些词汇表把标识放在 IRI、
