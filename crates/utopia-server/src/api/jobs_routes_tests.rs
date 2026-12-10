@@ -116,19 +116,39 @@ async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Resu
         serde_json::json!({"kb_id": other_kb}),
     )
     .await?;
-    // 两侧绑定各来几条，验证 counts 也按库隔离：别的库的 bound 不该算进这个库的进度
+    // 两侧绑定各来几条，验证 counts 也按库隔离：别的库的 bound 不该算进这个库的进度。
+    // 表约束：id 无默认值（生产路径生成），且 bound 必须有 type_id（shape 检查）——
+    // 照生产的样子先建两个类，再把 bound 绑上去
+    let class_a = Uuid::now_v7();
+    let class_c = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO type_bindings (kb_id, kind_word, words, status, decided_at)
-         VALUES ($1,'word-a','{}','bound',now()), ($1,'word-b','{}','none',now())",
+        "INSERT INTO entity_types (id, kb_id, key, label)
+         VALUES ($1, $2, 'class-a', 'class-a'), ($3, $4, 'class-c', 'class-c')",
     )
+    .bind(class_a)
     .bind(kb)
+    .bind(class_c)
+    .bind(other_kb)
     .execute(&pool)
     .await?;
     sqlx::query(
-        "INSERT INTO type_bindings (kb_id, kind_word, words, status, decided_at)
-         VALUES ($1,'word-c','{}','bound',now())",
+        "INSERT INTO type_bindings (id, kb_id, kind_word, words, type_id, status, decided_at)
+         VALUES ($2, $1, 'word-a', '{}', $3, 'bound', now()),
+                ($4, $1, 'word-b', '{}', NULL, 'none', now())",
+    )
+    .bind(kb)
+    .bind(Uuid::now_v7())
+    .bind(class_a)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO type_bindings (id, kb_id, kind_word, words, type_id, status, decided_at)
+         VALUES ($2, $1, 'word-c', '{}', $3, 'bound', now())",
     )
     .bind(other_kb)
+    .bind(Uuid::now_v7())
+    .bind(class_c)
     .execute(&pool)
     .await?;
     let active = utopia_store::jobs::active_in_kb(&pool, kb).await?;
@@ -149,6 +169,10 @@ async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Resu
     assert_eq!(none, 1);
     sqlx::query("DELETE FROM type_bindings WHERE kb_id = ANY($1)")
         .bind([kb, other_kb].as_slice())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM entity_types WHERE id = ANY($1)")
+        .bind([class_a, class_c].as_slice())
         .execute(&pool)
         .await?;
     sqlx::query("DELETE FROM jobs WHERE id=ANY($1)")
