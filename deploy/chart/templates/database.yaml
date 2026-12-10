@@ -42,6 +42,17 @@ metadata:
 spec:
   instances: 1
   imageName: {{ .Values.database.cloudnativepg.image }}
+  {{- with .Values.database.cloudnativepg.affinity }}
+  affinity:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if .Values.database.cloudnativepg.backup.objectStore }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ .Release.Name }}-db
+  {{- end }}
   bootstrap:
     initdb:
       database: utopia
