@@ -1008,13 +1008,24 @@ fn split_zone(clock: &str) -> Option<(&str, chrono::Duration)> {
     let i = clock.rfind(['+', '-'])?;
     let (c, zone) = clock.split_at(i);
     let sign: i64 = if zone.starts_with('-') { -1 } else { 1 };
-    let digits: String = zone[1..].chars().filter(|ch| ch.is_ascii_digit()).collect();
+    // 只认 `HH`、`HHMM`、`HH:MM`，且时 < 24、分 < 60：从前先滤掉非数字再数位数，
+    // `+0a5` 读成 +05，`+05:99` 读成六小时三十九分，钟点被一个不存在的偏移挪走
+    let digits = &zone[1..];
     let (hh, mm) = match digits.len() {
-        2 => (&digits[..2], "0"),
-        4 => (&digits[..2], &digits[2..]),
+        2 => (digits, "00"),
+        4 => digits.split_at(2),
+        5 if digits.as_bytes()[2] == b':' => (&digits[..2], &digits[3..]),
         _ => return None,
     };
-    let (h, m): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
+    let two = |d: &str| -> Option<i64> {
+        d.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| d.parse().ok())?
+    };
+    let (h, m) = (two(hh)?, two(mm)?);
+    if h >= 24 || m >= 60 {
+        return None;
+    }
     Some((c, chrono::Duration::minutes(sign * (h * 60 + m))))
 }
 
@@ -1311,6 +1322,19 @@ mod tests {
             (t.to_rfc3339(), p),
             ("2026-06-01T00:00:00+00:00".to_string(), "day")
         );
+        // 读不成偏移的时区和没写时区一样：只记那一天，不按错的偏移挪钟点
+        for s in [
+            "2026-06-01T14:32+05:99",
+            "2026-06-01T14:32+99:00",
+            "2026-06-01T14:32+0a5",
+        ] {
+            let (t, p) = parse_time(s).unwrap();
+            assert_eq!(
+                (t.to_rfc3339(), p),
+                ("2026-06-01T00:00:00+00:00".to_string(), "day"),
+                "{s}"
+            );
+        }
         assert!(parse_time("null").is_none());
         assert!(parse_time("").is_none());
         assert!(parse_time("下个月").is_none());
