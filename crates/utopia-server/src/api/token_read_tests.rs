@@ -92,6 +92,17 @@ impl Fixture {
             .1
     }
 
+    /// 把某人在某库的矩阵角色换成另一档
+    async fn set_role(&self, user: Uuid, kb: Uuid, role: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE kb_members SET role = $1 WHERE kb_id = $2 AND user_id = $3")
+            .bind(role)
+            .bind(kb)
+            .bind(user)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     fn read_paths(&self) -> [(Method, String); 13] {
         let (kb, person, knows, entity, fact, doc) = (
             self.kb,
@@ -283,9 +294,96 @@ async fn an_export_by_token_is_audited_under_its_owner_with_the_token_id() -> an
         .await?;
         let expected = (
             Some(f.reader),
-            json!({ "format": "ttl", "token_id": token_id }),
+            json!({ "format": "ttl", "scope": "all", "token_id": token_id }),
         );
         anyhow::ensure!(audited == expected, "{audited:?}");
+        Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 本体导出：`scope=ontology` 只发本体的类、关系、属性与约束，文档、实体、
+/// 事实一概不进文件；审计行带上 scope；未知范围 422。
+#[tokio::test]
+async fn an_ontology_scope_export_carries_only_vocabulary() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        // 导出门槛按矩阵角色走；admin 在这条门槛的任何版本下都能导，
+        // 测试因此不依赖门槛是 viewer 还是更高的角色
+        f.set_role(f.reader, f.kb, "admin").await?;
+        let token = f.read_token(f.kb).await;
+
+        // Fixture 里 person / knows 已建；再补一条字面值属性和一句事实，
+        // 本体导出应当带着 property 的 datatype 范围，而不带任何事实
+        let (age, fact_of_age) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query(
+            "INSERT INTO relation_types(id,kb_id,key,label,temporal,kind,datatype)
+             VALUES($1,$2,'age','age','state','attribute','number')",
+        )
+        .bind(age)
+        .bind(f.kb)
+        .execute(&f.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_value,recorded_at,confidence)
+             VALUES($1,$2,$3,$4,'{\"value\": 42}'::jsonb,'2026-01-01',0.9)",
+        )
+        .bind(fact_of_age)
+        .bind(f.kb)
+        .bind(f.entity)
+        .bind(age)
+        .execute(&f.pool)
+        .await?;
+
+        let path = format!("/kbs/{}/export?format=turtle&scope=ontology", f.kb);
+        let request = Request::get(format!("/api/v1{path}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())?;
+        let response = f.app.clone().oneshot(request).await?;
+        anyhow::ensure!(response.status() == StatusCode::OK, "{}", response.status());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body = String::from_utf8(bytes.to_vec())?;
+
+        // 本体的类与关系要进文件，属性带 datatype 范围（xsd:decimal）
+        anyhow::ensure!(body.contains("person"), "class missing: {body}");
+        anyhow::ensure!(body.contains("knows"), "relation missing: {body}");
+        anyhow::ensure!(body.contains("age"), "attribute missing: {body}");
+        anyhow::ensure!(
+            body.contains("xsd:decimal"),
+            "datatype range missing ({body})"
+        );
+        // 文档/实体/事实/派生的 IRI 家族一概没有
+        anyhow::ensure!(!body.contains(":entity:"), "entity leaked: {body}");
+        anyhow::ensure!(!body.contains(":fact:"), "fact leaked: {body}");
+        anyhow::ensure!(!body.contains(":document:"), "document leaked: {body}");
+        anyhow::ensure!(!body.contains(":derived:"), "derived leaked: {body}");
+
+        let audited: (Option<Uuid>, serde_json::Value) = sqlx::query_as(
+            "SELECT actor_id, detail FROM audit_events WHERE kb_id = $1 AND action = 'kb.exported'",
+        )
+        .bind(f.kb)
+        .fetch_one(&f.pool)
+        .await?;
+        let token_id = utopia_store::tokens::authenticate(&f.pool, &token)
+            .await?
+            .token_id
+            .to_string();
+        anyhow::ensure!(
+            audited.1["scope"] == json!("ontology") && audited.1["token_id"] == json!(token_id),
+            "{audited:?}"
+        );
+
+        // 未知 scope 要 422（与未知 format 同等）
+        let bad = format!("/kbs/{}/export?scope=banana", f.kb);
+        let status = f.send(Method::GET, &bad, &token).await?;
+        anyhow::ensure!(
+            status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {status}"
+        );
         Ok(())
     }
     .await;
