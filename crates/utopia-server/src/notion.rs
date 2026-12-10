@@ -161,7 +161,9 @@ fn retry_after(header: Option<&str>) -> Duration {
     header
         .and_then(|h| h.trim().parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(Duration::from_secs_f64)
+        // 先截顶再换成 Duration：`from_secs_f64` 遇到超出 Duration 的秒数（如 `1e20`）
+        // 会 panic，同步任务就死在一个头上
+        .map(|s| Duration::from_secs_f64(s.min(RETRY_AFTER_CAP.as_secs_f64())))
         .unwrap_or(DEFAULT_RETRY_AFTER)
         .min(RETRY_AFTER_CAP)
 }
@@ -538,6 +540,7 @@ mod tests {
         assert_eq!(retry_after(Some("soon")), DEFAULT_RETRY_AFTER);
         assert_eq!(retry_after(Some("-2")), DEFAULT_RETRY_AFTER);
         assert_eq!(retry_after(Some("600")), RETRY_AFTER_CAP);
+        assert_eq!(retry_after(Some("1e20")), RETRY_AFTER_CAP);
     }
 
     /// 有人给出真 token 时才跑，CI 上永远跳过。
