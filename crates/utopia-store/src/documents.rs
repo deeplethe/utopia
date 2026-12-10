@@ -2105,19 +2105,6 @@ pub async fn queue_extraction(
     Ok(ids)
 }
 
-/// 抽取失败：状态与原因一起落库，界面才有东西可展示。
-pub async fn set_graph_failed(pool: &PgPool, id: Uuid, error: &str) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE documents SET graph_status = 'failed', graph_error = $2, updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(error)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// 抽取任务的所有权凭证：每次"开始新一轮抽取"自增。
 ///
 /// 单靠 graph_status 认领无效——旧任务回读时，接手的新任务可能已把状态写回

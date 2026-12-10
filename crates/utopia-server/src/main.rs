@@ -225,6 +225,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 任务分发：新任务类型在这里注册
     let worker_state = state.clone();
+    let outcome_state = state.clone();
     let job_metrics = telemetry
         .as_ref()
         .map(|telemetry| telemetry::JobMetrics::new(&telemetry.meter()));
@@ -262,6 +263,18 @@ async fn main() -> anyhow::Result<()> {
                         duration,
                     },
                 );
+            }
+            // 抽取失败时，文档状态随任务结果一起写下（queued 还会重试，failed 不会，#1581）；
+            // 写下之后才通知页面，页面重读时读到的就是这个结果
+            if job.kind == "extract_document" && outcome != "ok" {
+                if let Ok(id) = payload_document_id(&job.payload) {
+                    let st = outcome_state.clone();
+                    tokio::spawn(async move {
+                        if let Ok(doc) = utopia_store::documents::get(&st.pool, id).await {
+                            st.emit_document(doc.kb_id, id);
+                        }
+                    });
+                }
             }
         },
     ));

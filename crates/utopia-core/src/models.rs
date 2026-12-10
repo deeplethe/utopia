@@ -102,9 +102,10 @@ pub struct Document {
     /// 服务端边抽取边填；`time_context_at` 是最近一次写下它的时刻
     pub time_context: Option<serde_json::Value>,
     pub time_context_at: Option<DateTime<Utc>>,
-    /// 图谱抽取状态：none → queued → extracting → done | failed
+    /// 图谱抽取状态：none → queued → extracting → done | failed。一次失败之后还会重试的
+    /// 回到 queued；failed 表示不会再跑了（#1581）
     pub graph_status: String,
-    /// 抽取失败原因（失败时才有）。与 error 分列——那列归解析管道，
+    /// 抽取失败原因：failed 时，以及失败后排着重试的 queued 时才有。与 error 分列——那列归解析管道，
     /// set_status 会清空它，两者共用一列会互相抹掉。
     pub graph_error: Option<String>,
     pub text_len: i32,

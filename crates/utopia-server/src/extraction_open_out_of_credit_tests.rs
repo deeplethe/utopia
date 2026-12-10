@@ -88,15 +88,17 @@ async fn an_empty_balance_stops_the_document_and_keeps_what_was_applied() -> any
         // As `main.rs` does for a hopeless error
         anyhow::ensure!(crate::alerting::hopeless(&err), "not hopeless: {err:#}");
         let err = err.context(utopia_core::Terminal);
-        let job = utopia_store::jobs::Job {
-            id: 0,
-            kind: "extract_document".into(),
-            payload: json!({}),
-            attempts: 1,
-            max_attempts: 3,
-            locked_at: chrono::Utc::now(),
-        };
+        // The first of three attempts: the job layer writes `failed` at once for a Terminal error (#1581)
+        let job: utopia_store::jobs::Job = sqlx::query_as(
+            "INSERT INTO jobs (kind, payload, status, attempts, max_attempts, locked_at)
+             VALUES ('extract_document', $1, 'running', 1, 3, now())
+             RETURNING id, kind, payload, attempts, max_attempts, locked_at",
+        )
+        .bind(json!({ "document_id": doc.to_string() }))
+        .fetch_one(&pool)
+        .await?;
         crate::alerting::observe_job_failure(&state, &job, &err).await;
+        utopia_store::jobs::mark_failed(&pool, &job, &err).await?;
         let alerts: Vec<String> = sqlx::query_scalar(
             "DELETE FROM alerts WHERE NOT (id = ANY($1)) AND detail->>'job' = 'extract_document'
              RETURNING kind",
@@ -118,6 +120,10 @@ async fn an_empty_balance_stops_the_document_and_keeps_what_was_applied() -> any
         Ok((alerts, facts, extracted, status))
     }
     .await;
+    sqlx::query("DELETE FROM jobs WHERE payload->>'document_id' = $1")
+        .bind(doc.to_string())
+        .execute(&pool)
+        .await?;
     sqlx::query("DELETE FROM organizations WHERE id=$1")
         .bind(org)
         .execute(&pool)
