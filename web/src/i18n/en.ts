@@ -1436,7 +1436,7 @@ export const en = {
     chatShapeRefused: (error: string) => `refused: ${error}`,
     chatShapeTimedOut: (error: string) => `timed out (${error})`,
     okDim: (dim: number) => `Reachable and authenticated (dim ${dim})`,
-    unsaved: "Unsaved changes. Save this card to test them.",
+    unsaved: "Unsaved changes. Test them as they are, or save this card to use them.",
     readersTitle: "Reading scans and recordings",
     readersIntro:
       "Scanned PDFs, images and recordings have no text to parse, so each needs its own reader. They are set apart from chat so that sensitive files can stay on your own servers. A file that arrives before its reader waits, and the message center says so; saving the reader reads it.",
