@@ -701,3 +701,182 @@ async fn an_exported_ontology_imports_into_an_empty_base() -> anyhow::Result<()>
     f.cleanup().await?;
     result
 }
+
+/// 本体接口里某个键的关系类型；没有就是 `Null`
+fn relation_type(ontology: &Value, key: &str) -> Value {
+    ontology["relation_types"]
+        .as_array()
+        .and_then(|all| all.iter().find(|entry| entry["key"] == key))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// 测试用本体：`ex:Run` 上带注解的 `ex:outcome`，和没注解的 `ex:note`
+fn run_ontology(outcome_annotation: &str) -> String {
+    format!(
+        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         @prefix utopia: <urn:utopia:ns:> .\n\
+         @prefix ex: <http://example.org/> .\n\
+         ex:Run a owl:Class ; rdfs:label \"Run\" .\n\
+         ex:outcome a owl:DatatypeProperty ; rdfs:label \"outcome\" ; \
+         rdfs:domain ex:Run {outcome_annotation} .\n\
+         ex:note a owl:DatatypeProperty ; rdfs:label \"note\" ; rdfs:domain ex:Run .\n"
+    )
+}
+
+/// 导入读 `utopia:display`（0077）：属性写了怎么显示，导进来原样存下，
+/// 本体接口在每个关系类型上以 `display` 字段给出；没写的给 `{}`
+#[tokio::test]
+async fn an_imported_property_serves_the_display_it_declares() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("display").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle =
+            run_ontology("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(kb, &token, &turtle).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let (status, ontology) = f
+            .send("GET", &format!("/kbs/{kb}/ontology"), &token, None)
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {ontology}");
+        let relation = |key: &str| relation_type(&ontology, key);
+        let outcome = relation("outcome");
+        anyhow::ensure!(
+            outcome["display"] == json!({"display": "status", "tones": "passed=ok,failed=danger"}),
+            "an annotated property serves its display: {outcome}"
+        );
+        let note = relation("note");
+        anyhow::ensure!(
+            note["display"] == json!({}),
+            "a property the file says nothing about serves an empty display: {note}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 重导入跟 `temporal` 一个规矩（0077 决定 4）：文件给了 `display` 或 `tones` 的属性，
+/// 整个 display 以文件为准（旧 tones 不会比 status 活得久）；两样都没给的不动；
+/// `display "none"` 清空
+#[tokio::test]
+async fn a_re_imported_property_keeps_changes_or_clears_its_display_as_the_file_says(
+) -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let kb = f.seeded_kb("display-reimport").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle = run_ontology;
+        let stored_display = || {
+            let pool = f.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Value>(
+                    "SELECT display FROM relation_types
+                      WHERE kb_id = $1 AND iri = 'http://example.org/outcome'",
+                )
+                .bind(kb)
+                .fetch_one(&pool)
+                .await
+            }
+        };
+
+        let declared =
+            turtle("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(kb, &token, &declared).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let first = json!({"display": "status", "tones": "passed=ok,failed=danger"});
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == first,
+            "a fresh import stores the display: {stored}"
+        );
+
+        let (status, body) = f.import_turtle(kb, &token, &turtle("")).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == first,
+            "an unannotated re-import leaves the display alone: {stored}"
+        );
+
+        let link = turtle("; utopia:display \"link\"");
+        let (status, body) = f.import_turtle(kb, &token, &link).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(
+            stored == json!({"display": "link"}),
+            "a re-import writes the whole display the file now declares: {stored}"
+        );
+
+        let none = turtle("; utopia:display \"none\"");
+        let (status, body) = f.import_turtle(kb, &token, &none).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let stored = stored_display().await?;
+        anyhow::ensure!(stored == json!({}), "none clears the display: {stored}");
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
+
+/// 导出把 display 写回 `temporal` 旁边（0077 决定 5）：导出再导入得到同样的值；
+/// 没有 display 的属性不写注解
+#[tokio::test]
+async fn an_exported_display_re_imports_to_the_same_value() -> anyhow::Result<()> {
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let origin = f.seeded_kb("display-out").await?;
+        let copy = f.seeded_kb("display-in").await?;
+        let token = f.token(f.admin, "write", None).await;
+        let turtle =
+            run_ontology("; utopia:display \"status\" ; utopia:tones \"passed=ok,failed=danger\"");
+        let (status, body) = f.import_turtle(origin, &token, &turtle).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+
+        let request = Request::get(format!(
+            "/api/v1/kbs/{origin}/export?format=turtle&scope=ontology"
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())?;
+        let response = f.app.clone().oneshot(request).await?;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let exported = String::from_utf8(bytes.to_vec())?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {exported}");
+
+        let (status, body) = f.import_turtle(copy, &token, &exported).await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {body}");
+        let (status, ontology) = f
+            .send("GET", &format!("/kbs/{copy}/ontology"), &token, None)
+            .await?;
+        anyhow::ensure!(status == StatusCode::OK, "{status} {ontology}");
+        let outcome = relation_type(&ontology, "outcome");
+        anyhow::ensure!(
+            outcome["display"] == json!({"display": "status", "tones": "passed=ok,failed=danger"}),
+            "the re-imported property serves the exported display: {outcome}\nexported:\n{exported}"
+        );
+        let note = relation_type(&ontology, "note");
+        anyhow::ensure!(
+            note["display"] == json!({}),
+            "a property without display stays empty after the round trip: {note}"
+        );
+        anyhow::ensure!(
+            exported.matches("display").count() == 1,
+            "only the annotated property exports a display: {exported}"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    result
+}
