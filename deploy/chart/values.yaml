@@ -28,6 +28,21 @@ database:
     existingSecret: ""
     size: 20Gi
     storageClass: ""
+    # Where the database pods run: the Cluster's `affinity` as written
+    # (nodeSelector, tolerations, nodeAffinity).
+    affinity: {}
+    # Base backups and WAL through the barman-cloud plugin. `objectStore` is
+    # the `configuration` of its ObjectStore as written (S3, GCS or Azure
+    # Blob, with the Secret holding the credentials); empty: no backups.
+    backup:
+      objectStore: {}
+      #  destinationPath: s3://my-bucket/utopia
+      #  s3Credentials:
+      #    accessKeyId: { name: utopia-backup, key: access-key-id }
+      #    secretAccessKey: { name: utopia-backup, key: secret-access-key }
+      retentionPolicy: 30d
+      # Six fields, seconds first: every night at 02:00.
+      schedule: "0 0 2 * * *"
 
 # Optional Secret with the keys secret-key and jwt-secret. Without it the app
 # keeps the key in the data volume and the JWT secret in the database.
@@ -42,6 +57,17 @@ extraEnv: []
 resources:
   requests: { cpu: 250m, memory: 512Mi }
   limits: { memory: 2Gi }
+
+# Where the server pod runs. Empty: the scheduler decides.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# With one replica the budget allows no voluntary eviction, so a node drain
+# waits until you delete the pod yourself.
+podDisruptionBudget:
+  enabled: false
 
 service:
   port: 80
@@ -79,3 +105,34 @@ networkPolicy:
   # Everything else the server calls (model and embedding APIs, sources, an
   # OTLP collector), as NetworkPolicyEgressRule entries.
   extraEgress: []
+
+# Needs the External Secrets operator. Writes the Secrets named in
+# database.existingSecret (or database.cloudnativepg.existingSecret) and
+# keys.existingSecret from your secret store.
+externalSecrets:
+  enabled: false
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  refreshInterval: 1h
+  # Where each value lives in the store, as ExternalSecret remoteRef entries.
+  # external mode: databaseUrl is required, migrationUrl is optional.
+  databaseUrl: {}
+  #  key: prod/utopia
+  #  property: database-url
+  migrationUrl: {}
+  # cloudnativepg mode: the password of utopia_app.
+  appRolePassword: {}
+  # Optional, with keys.existingSecret.
+  secretKey: {}
+  jwtSecret: {}
+
+# Needs the Prometheus operator. The pod and volume alerts read
+# kube-state-metrics and the kubelet; the job and model alerts read what the
+# server exports once OTEL_EXPORTER_OTLP_ENDPOINT is in extraEnv.
+alerts:
+  enabled: false
+  # Extra labels on the PrometheusRule, if your Prometheus selects rules by label.
+  labels: {}
+  # How long the oldest queued job may wait. Raise it for bulk imports.
+  oldestWaitSeconds: 3600

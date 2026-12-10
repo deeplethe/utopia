@@ -138,3 +138,111 @@ networkPolicy:
 A plain `NetworkPolicy` matches addresses, not host names, so one API host
 cannot be singled out. Also leave out your cluster's pod and service ranges
 if they are outside the private ranges above.
+
+## Scheduling and disruptions
+
+`nodeSelector`, `tolerations`, `affinity` and `priorityClassName` go to the
+server pod as written. With CloudNativePG,
+`database.cloudnativepg.affinity` is the cluster's own `affinity` block, which
+takes `nodeSelector`, `tolerations` and `nodeAffinity` for the database pods.
+
+`podDisruptionBudget.enabled=true` adds a budget with `maxUnavailable: 0`.
+With one replica there is no gentler choice: a budget that allows one
+eviction protects nothing, and this one allows none. So `kubectl drain`, the
+cluster autoscaler and node upgrades wait at this pod until you delete it
+yourself (`kubectl delete pod` is not an eviction) or turn the budget off.
+Turn it on if you want to pick the moment the server restarts, and leave it
+off if nodes must drain unattended. Managed node upgrades usually force the
+eviction after a timeout anyway.
+
+CloudNativePG keeps a budget for its own pods, so the chart adds none for the
+database. With one instance that budget also holds a drain; see
+[its documentation](https://cloudnative-pg.io/documentation/current/kubernetes_upgrade/)
+for how to move the instance first.
+
+## External Secrets
+
+With the [External Secrets](https://external-secrets.io) operator and a
+secret store, the chart can write the Secrets it otherwise expects from you.
+You still choose their names through `database.existingSecret` (or
+`database.cloudnativepg.existingSecret`) and `keys.existingSecret`, and say
+where each value lives in the store:
+
+```yaml
+database:
+  existingSecret: utopia-db
+keys:
+  existingSecret: utopia-keys
+externalSecrets:
+  enabled: true
+  secretStoreRef: { kind: ClusterSecretStore, name: vault }
+  databaseUrl: { key: prod/utopia, property: database-url }
+  migrationUrl: { key: prod/utopia, property: migration-url }
+  secretKey: { key: prod/utopia, property: secret-key }
+  jwtSecret: { key: prod/utopia, property: jwt-secret }
+```
+
+Each entry is an ExternalSecret `remoteRef`, so `version` and the other
+fields work too. `databaseUrl` is required in external mode, the rest is
+optional. With CloudNativePG, set `externalSecrets.appRolePassword` instead
+of the two URLs: the chart wraps it in the basic-auth Secret for
+`utopia_app`, which also solves the generated password under GitOps. A
+running pod reads a changed value at its next restart.
+
+## Backups
+
+With CloudNativePG and its
+[barman-cloud plugin](https://cloudnative-pg.io/plugin-barman-cloud/)
+installed, filling `database.cloudnativepg.backup.objectStore` turns on
+continuous WAL archiving and a nightly base backup to S3, GCS or Azure Blob:
+
+```yaml
+database:
+  mode: cloudnativepg
+  cloudnativepg:
+    backup:
+      objectStore:
+        destinationPath: s3://my-bucket/utopia
+        s3Credentials:
+          accessKeyId: { name: utopia-backup, key: access-key-id }
+          secretAccessKey: { name: utopia-backup, key: secret-access-key }
+```
+
+`objectStore` is the plugin's `ObjectStore` configuration as written, and you
+create the credentials Secret it names. `retentionPolicy` (30 days) and
+`schedule` (02:00 every night) can be changed. Restoring means starting a new
+cluster from the object store, as the plugin's documentation describes. The
+chart does not do it for you.
+
+This covers the database only. The server's data volume holds the original
+files, the full-text index and, unless you set `keys.existingSecret`, the
+`secret.key` that decrypts stored credentials. Nothing in the chart copies
+it. Use CSI volume snapshots or a tool like Velero for the `<release>-data`
+claim, on a schedule close to the database's, and try a restore of both
+before you need one. With your own Postgres, its backups are yours as well.
+
+## Alerts
+
+`alerts.enabled=true` adds a `PrometheusRule` for the
+[Prometheus operator](https://prometheus-operator.dev). If your Prometheus
+selects rules by label, add it in `alerts.labels`.
+
+| Alert | Fires when | Reads |
+| --- | --- | --- |
+| `UtopiaNotReady` | the server pod has not been ready for 15 minutes | kube-state-metrics |
+| `UtopiaVolumeFilling` | the data or database volume is over 85% full | kubelet |
+| `UtopiaJobsWaiting` | the oldest queued job has waited longer than `alerts.oldestWaitSeconds` (one hour) | `utopia.jobs.queue.oldest_wait` |
+| `UtopiaJobsFailing` | over 20% of background jobs end as `failed` | `utopia.jobs.completed` |
+| `UtopiaModelCallsFailing` | over 20% of model calls end in an error | `utopia.llm.call.duration` |
+
+The last three need the server's own metrics, which it sends over OTLP once
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set in `extraEnv`. The rules use the names
+Prometheus gives them by default: dots become underscores and the unit and
+type are added, so `utopia.jobs.queue.oldest_wait` in seconds is
+`utopia_jobs_queue_oldest_wait_seconds` and the counter
+`utopia.jobs.completed` is `utopia_jobs_completed_total`. If your collector
+keeps the dots or drops the suffixes, these three stay silent. They also do
+not tell two installs apart, because the server's metrics carry no namespace
+label of their own. A long first migration can trip `UtopiaNotReady`, and a
+bulk import can trip `UtopiaJobsWaiting`, so raise the threshold or silence
+them for those.
