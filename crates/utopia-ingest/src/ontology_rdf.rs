@@ -66,6 +66,9 @@ pub struct OwlProperty {
     /// 导入端从前不读——一份本体自己说「这条关系是一个时刻」，导进来还是 `state`。
     /// 没写或写了别的值都是 `None`，落库时按 `state`；数据属性读了也不用
     pub temporal: Option<String>,
+    /// `utopia:display` / `utopia:tones` 合成的展示声明（0077）：`None` 是文件没说；
+    /// `Some({})` 是 `none`（文件明说清掉）；否则 `{"display": ..}`，有 tones 时再带 `"tones": ..`
+    pub display: Option<serde_json::Value>,
 }
 
 /// 一次解析的结果。`unprojected` 是**报告**不是错误——见模块文档。
@@ -351,6 +354,11 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
     // `utopia:temporal` 说的时间语义；只认三个值
     let mut temporal: BTreeMap<String, String> = BTreeMap::new();
     let utopia_temporal = format!("{UTOPIA_NS}temporal");
+    // `utopia:display` / `utopia:tones` 的全部字面值；合不合法要等知道属性种类才能判
+    let mut displays: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let utopia_display = format!("{UTOPIA_NS}display");
+    let utopia_tones = format!("{UTOPIA_NS}tones");
     let known = |p: &str| {
         p == RDF_TYPE
             || p == format!("{RDFS}label")
@@ -380,6 +388,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             .as_ref()
             .map(|(v, _)| v.as_str())
             .filter(|v| p == utopia_temporal && matches!(*v, "state" | "event" | "eternal"));
+        let literal = t.object_lit.as_ref().map(|(v, _)| v.as_str());
         if p == format!("{RDFS}label") {
             if let Some(l) = &t.object_lit {
                 labels.entry(t.subject.clone()).or_default().push(l.clone());
@@ -461,6 +470,16 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             }
         } else if let Some(v) = declared_temporal {
             temporal.entry(t.subject.clone()).or_insert(v.to_string());
+        } else if let Some(v) = literal.filter(|_| p == utopia_display) {
+            displays
+                .entry(t.subject.clone())
+                .or_default()
+                .push(v.to_string());
+        } else if let Some(v) = literal.filter(|_| p == utopia_tones) {
+            tones
+                .entry(t.subject.clone())
+                .or_default()
+                .push(v.to_string());
         } else if !known(p) {
             // 报告而不是丢弃：预览页要能说清"这个文件里还有什么我们没消费"
             *proj.unprojected.entry(p.to_string()).or_insert(0) += 1;
@@ -567,6 +586,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
         .chain(data_props.iter())
         .chain(plain_props.iter())
         .collect();
+    let (mut accepted_displays, mut accepted_tones) = (0, 0);
     for iri in all_props {
         let rs = ranges.get(iri).cloned().unwrap_or_default();
         // 走属性通道还是关系通道。显式声明说了算；没说的看 range：
@@ -581,6 +601,16 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
         } else {
             !rs.is_empty() && rs.iter().all(|r| datatype_classes.contains(r))
         };
+        let (display, shown_taken, tones_taken) = if is_datatype {
+            declared_display(
+                displays.get(iri).map_or(&[][..], Vec::as_slice),
+                tones.get(iri).map_or(&[][..], Vec::as_slice),
+            )
+        } else {
+            (None, 0, 0)
+        };
+        accepted_displays += shown_taken;
+        accepted_tones += tones_taken;
         let declared_label = pick_lang(labels.get(iri));
         proj.properties.push(OwlProperty {
             key: key_from_iri_or_label(iri, declared_label.as_deref()),
@@ -600,11 +630,74 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             ranges: rs,
             ranges_union: union_ranged.contains(iri),
             temporal: temporal.get(iri).cloned(),
+            display,
             iri: iri.clone(),
         });
     }
+    for (predicate, collected, accepted) in [
+        (utopia_display, &displays, accepted_displays),
+        (utopia_tones, &tones, accepted_tones),
+    ] {
+        let rejected = collected.values().map(Vec::len).sum::<usize>() - accepted;
+        if rejected > 0 {
+            *proj.unprojected.entry(predicate).or_insert(0) += rejected;
+        }
+    }
     order_by_home_namespace(&mut proj);
     Ok(proj)
+}
+
+const DISPLAY_VALUES: [&str; 6] = ["title", "status", "span_start", "span_end", "link", "key"];
+const TONE_VALUES: [&str; 3] = ["ok", "warn", "danger"];
+
+/// `value=tone,..` 归一：去空白，重复的键留第一个；任何一对不合法整条作废
+fn normalized_tones(literal: &str) -> Option<String> {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for pair in literal.split(',') {
+        let (value, tone) = pair.split_once('=')?;
+        let (value, tone) = (value.trim(), tone.trim());
+        if value.is_empty() || !TONE_VALUES.contains(&tone) {
+            return None;
+        }
+        if !pairs.iter().any(|(seen, _)| *seen == value) {
+            pairs.push((value, tone));
+        }
+    }
+    Some(
+        pairs
+            .iter()
+            .map(|(value, tone)| format!("{value}={tone}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// 数据类型属性的展示声明，加上接受了几条 display / tones 三元组
+/// （第一条合法的生效，其余合法的静默吞掉）
+fn declared_display(
+    shown: &[String],
+    tones: &[String],
+) -> (Option<serde_json::Value>, usize, usize) {
+    let valid_shown: Vec<&str> = shown
+        .iter()
+        .map(String::as_str)
+        .filter(|v| *v == "none" || DISPLAY_VALUES.contains(v))
+        .collect();
+    let Some(&first) = valid_shown.first() else {
+        return (None, 0, 0);
+    };
+    if first == "none" {
+        return (Some(serde_json::json!({})), valid_shown.len(), 0);
+    }
+    let valid_tones: Vec<String> = match first {
+        "status" => tones.iter().filter_map(|t| normalized_tones(t)).collect(),
+        _ => Vec::new(),
+    };
+    let value = match valid_tones.first() {
+        Some(tone_map) => serde_json::json!({"display": first, "tones": tone_map}),
+        None => serde_json::json!({"display": first}),
+    };
+    (Some(value), valid_shown.len(), valid_tones.len())
 }
 
 /// 属性 IRI → 形状给它的 domain 或 range（去重、有序，重导入结果一样）
@@ -1799,6 +1892,87 @@ ex:met a owl:ObjectProperty ; rdfs:label "met" ; utopia:temporal "sometimes" .
         // 三个值以外的不猜：留空并按谓词报告出来，只有 `met` 那一条，预览页能说清它没进来
         assert_eq!(by("met").temporal, None);
         assert_eq!(p.unprojected.get("urn:utopia:ns:temporal"), Some(&1));
+    }
+
+    /// `utopia:display` / `utopia:tones` 要被读出来（0077）。
+    #[test]
+    fn a_datatype_property_keeps_the_display_it_declares() {
+        let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix ex: <http://example.org/> .
+
+ex:Person a owl:Class .
+ex:verdict a owl:DatatypeProperty ; rdfs:label "verdict" ; utopia:display "status" ; utopia:tones "passed=ok,failed=danger" .
+ex:homepage a owl:DatatypeProperty ; rdfs:label "homepage" ; utopia:display "link" .
+ex:nickname a owl:DatatypeProperty ; rdfs:label "nickname" .
+ex:cleared a owl:DatatypeProperty ; rdfs:label "cleared" ; utopia:display "none" .
+"#;
+        let p = project(ttl.as_bytes(), RdfFormat::Turtle).expect("解析");
+        let by = |k: &str| {
+            p.properties
+                .iter()
+                .find(|x| x.key == k)
+                .unwrap_or_else(|| panic!("没有 {k}"))
+        };
+        assert_eq!(
+            by("verdict").display,
+            Some(serde_json::json!({"display": "status", "tones": "passed=ok,failed=danger"}))
+        );
+        assert_eq!(
+            by("homepage").display,
+            Some(serde_json::json!({"display": "link"}))
+        );
+        assert_eq!(by("nickname").display, None);
+        assert_eq!(by("cleared").display, Some(serde_json::json!({})));
+    }
+
+    #[test]
+    fn a_display_annotation_that_is_not_valid_is_reported_and_not_kept() {
+        let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix ex: <http://example.org/> .
+
+ex:Run a owl:Class ; utopia:display "title" .
+ex:runner a owl:ObjectProperty ; utopia:display "link" .
+ex:badge a owl:DatatypeProperty ; utopia:display "badge" .
+ex:homepage a owl:DatatypeProperty ; utopia:display "link" ; utopia:tones "up=ok" .
+ex:orphan a owl:DatatypeProperty ; utopia:tones "up=ok" .
+ex:verdict a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=ok,failed" .
+ex:grade a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=blue" .
+ex:outcome a owl:DatatypeProperty ; utopia:display "status" ; utopia:tones "passed=ok,passed=danger,failed=warn" .
+"#;
+        let p = project(ttl.as_bytes(), RdfFormat::Turtle).expect("解析");
+        let by = |k: &str| {
+            p.properties
+                .iter()
+                .find(|x| x.key == k)
+                .unwrap_or_else(|| panic!("没有 {k}"))
+        };
+        assert_eq!(by("runner").display, None);
+        assert_eq!(by("badge").display, None);
+        assert_eq!(
+            by("homepage").display,
+            Some(serde_json::json!({"display": "link"}))
+        );
+        assert_eq!(by("orphan").display, None);
+        assert_eq!(
+            by("verdict").display,
+            Some(serde_json::json!({"display": "status"}))
+        );
+        assert_eq!(
+            by("grade").display,
+            Some(serde_json::json!({"display": "status"}))
+        );
+        assert_eq!(
+            by("outcome").display,
+            Some(serde_json::json!({"display": "status", "tones": "passed=ok,failed=warn"}))
+        );
+        assert_eq!(p.unprojected.get("urn:utopia:ns:display"), Some(&3));
+        assert_eq!(p.unprojected.get("urn:utopia:ns:tones"), Some(&4));
     }
 }
 

@@ -171,6 +171,7 @@ pub struct ExportRelation {
     pub datatype: Option<String>,
     pub unit: Option<String>,
     pub temporal: String,
+    pub display: serde_json::Value,
     pub functional: bool,
     pub inverse_functional: bool,
     pub is_transitive: bool,
@@ -337,7 +338,7 @@ pub async fn relations(
 ) -> AppResult<Vec<ExportRelation>> {
     let relations: Vec<ExportRelation> = sqlx::query_as(
         "SELECT r.id, r.key, r.label, r.description, r.iri, r.kind, r.datatype, r.unit,
-                r.temporal, r.functional, r.inverse_functional,
+                r.temporal, r.display, r.functional, r.inverse_functional,
                 r.is_transitive, r.is_symmetric, r.is_asymmetric, r.is_irreflexive,
                 r.inverse_of, r.sub_property_of,
                 COALESCE(ARRAY(SELECT d.entity_type_id FROM relation_type_domains d

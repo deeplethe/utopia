@@ -221,7 +221,7 @@ pub async fn relation_type_views(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Re
                 r.is_transitive, r.is_symmetric, r.is_asymmetric, r.is_irreflexive,
                 r.inverse_of, r.sub_property_of,
                 r.builtin, r.description,
-                r.kind, r.datatype, r.unit,
+                r.kind, r.datatype, r.unit, r.display,
                 ARRAY(SELECT d.entity_type_id FROM relation_type_domains d
                       WHERE d.relation_type_id = r.id) AS domains,
                 ARRAY(SELECT g.entity_type_id FROM relation_type_ranges g
@@ -1176,6 +1176,31 @@ pub async fn update_relation_from_import(
     Ok(true)
 }
 
+/// 重导入时只写文件说了的 display（0077 决定 4）；没说的不在这一批里，所以不动。
+/// 不推 `updated_at`：引擎从不读 display。
+pub async fn set_displays_from_import(
+    pool: &PgPool,
+    kb_id: Uuid,
+    displays: &[(&str, &serde_json::Value)],
+) -> AppResult<()> {
+    if displays.is_empty() {
+        return Ok(());
+    }
+    let iris: Vec<&str> = displays.iter().map(|(iri, _)| *iri).collect();
+    let values: Vec<&serde_json::Value> = displays.iter().map(|(_, display)| *display).collect();
+    sqlx::query(
+        "UPDATE relation_types r SET display = t.display
+           FROM UNNEST($2::text[], $3::jsonb[]) AS t(iri, display)
+          WHERE r.kb_id = $1 AND r.iri = t.iri AND r.kind = 'attribute'",
+    )
+    .bind(kb_id)
+    .bind(iris)
+    .bind(values)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// 记一次导入。原文已按内容寻址存进 blob，这里只记账。
 #[allow(clippy::too_many_arguments)]
 pub async fn record_import(
@@ -1700,6 +1725,8 @@ pub struct BulkRelation {
     /// `state` / `event` / `eternal`（0031）。OWL 自己没有这个概念，标准词表里的对象
     /// 属性全是 `state`；只有本体用 `utopia:temporal` 说了的才不是——导出端写的那一条
     pub temporal: String,
+    /// 属性的显示方式（0077）：`{}` = 没有
+    pub display: serde_json::Value,
 }
 
 /// 一次插完一批关系或属性，返回 key → id。语义同 [`create_entity_types_bulk`]。
@@ -1735,17 +1762,18 @@ pub async fn create_relation_types_bulk(
     let asyms: Vec<bool> = rows.iter().map(|r| r.asymmetric).collect();
     let irrefs: Vec<bool> = rows.iter().map(|r| r.irreflexive).collect();
     let temporals: Vec<&str> = rows.iter().map(|r| r.temporal.as_str()).collect();
+    let displays: Vec<&serde_json::Value> = rows.iter().map(|r| &r.display).collect();
     let out: Vec<(Uuid, String)> = sqlx::query_as(
         "INSERT INTO relation_types
              (id, kb_id, key, label, temporal, functional, inverse_functional,
               description, kind, datatype, iri,
-              is_transitive, is_symmetric, is_asymmetric, is_irreflexive)
+              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display)
          SELECT gen_random_uuid(), $1, k, l, tm, fu, iv, d, kind, dt, i,
-                tr, sy, asym, irr
+                tr, sy, asym, irr, disp
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                      $8::bool[], $9::bool[], $10::bool[], $11::bool[], $12::bool[], $13::bool[],
-                     $14::text[])
-              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm)
+                     $14::text[], $15::jsonb[])
+              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, disp)
          ON CONFLICT (kb_id, key) DO NOTHING
          RETURNING id, key",
     )
@@ -1763,6 +1791,7 @@ pub async fn create_relation_types_bulk(
     .bind(&asyms)
     .bind(&irrefs)
     .bind(&temporals)
+    .bind(&displays)
     .fetch_all(pool)
     .await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())

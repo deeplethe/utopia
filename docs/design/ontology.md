@@ -267,6 +267,12 @@ the prompt, a description is read by people and by the aligner.
   person changes `temporal` on the page and reads pick it up at once, and a vocabulary that
   annotates a property with `utopia:temporal` (what the export writes) is imported with that value,
   a re-import updating an existing relation's [0031].
+- **A datatype property may say how its value is shown.** `utopia:display` (`title`, `status`,
+  `span_start`, `span_end`, `link`, `key`) and, beside `status`, `utopia:tones` are read on import,
+  kept as one object on `relation_types.display`, served by `GET /kbs/{id}/ontology` and written
+  back on export. A re-import follows `temporal`: a file that annotates the property sets the whole
+  value, a file that says nothing leaves it, and `utopia:display "none"` clears it. The engine never
+  reads it, and the panel does not draw it yet [0077].
 
 ## Proposed and not built
 

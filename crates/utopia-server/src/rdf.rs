@@ -400,6 +400,12 @@ pub fn emit_relation(
     // 事实没有日期——读的人不看这一条，会把前者读成一天的状态、后者读成从不知何时起。
     // `state` 也写：导入把「没写」读成「不动」，不写它，改回 state 的关系重导入后还是 event
     sink.l(&iri, &utopia("temporal"), &text(r.temporal.clone()))?;
+    // 展示值也照抄（0077）：没有的不写，导入把「没写」读成「不动」
+    for name in ["display", "tones"] {
+        if let Some(value) = r.display.get(name).and_then(|v| v.as_str()) {
+            sink.l(&iri, &utopia(name), &text(value.to_string()))?;
+        }
+    }
     for d in &r.domains {
         if let Some(c) = vocab.class(*d) {
             let c = c.clone();
@@ -1024,6 +1030,7 @@ mod tests {
             datatype: (kind == "attribute").then(|| "number".to_string()),
             unit: None,
             temporal: "state".into(),
+            display: serde_json::json!({}),
             functional: true,
             inverse_functional: false,
             is_transitive: false,
