@@ -1010,17 +1010,16 @@ fn split_zone(clock: &str) -> Option<(&str, chrono::Duration)> {
     let sign: i64 = if zone.starts_with('-') { -1 } else { 1 };
     // 只认 `HH`、`HHMM`、`HH:MM`，且时 < 24、分 < 60：从前先滤掉非数字再数位数，
     // `+0a5` 读成 +05，`+05:99` 读成六小时三十九分，钟点被一个不存在的偏移挪走
-    let digits = &zone[1..];
-    let (hh, mm) = match digits.len() {
-        2 => (digits, "00"),
-        4 => digits.split_at(2),
-        5 if digits.as_bytes()[2] == b':' => (&digits[..2], &digits[3..]),
+    // 按字节对形状，不切 &str：`+aé5` 四个字节，切在第二个字节会落进 `é` 中间而 panic
+    let (hh, mm) = match zone.as_bytes() {
+        [_, h1, h2] => ([*h1, *h2], *b"00"),
+        [_, h1, h2, m1, m2] | [_, h1, h2, b':', m1, m2] => ([*h1, *h2], [*m1, *m2]),
         _ => return None,
     };
-    let two = |d: &str| -> Option<i64> {
-        d.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| d.parse().ok())?
+    let two = |d: [u8; 2]| -> Option<i64> {
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| i64::from((d[0] - b'0') * 10 + (d[1] - b'0')))
     };
     let (h, m) = (two(hh)?, two(mm)?);
     if h >= 24 || m >= 60 {
@@ -1327,6 +1326,7 @@ mod tests {
             "2026-06-01T14:32+05:99",
             "2026-06-01T14:32+99:00",
             "2026-06-01T14:32+0a5",
+            "2026-06-01T14:32+aé5",
         ] {
             let (t, p) = parse_time(s).unwrap();
             assert_eq!(
