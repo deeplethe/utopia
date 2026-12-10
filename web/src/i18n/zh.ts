@@ -1276,7 +1276,7 @@ export const zh: Strings = {
     chatShapeRefused: (error: string) => `被拒：${error}`,
     chatShapeTimedOut: (error: string) => `超时（${error}）`,
     okDim: (dim: number) => `已连通，认证通过（维度 ${dim}）`,
-    unsaved: "有未保存的修改。先保存这张卡，再测试。",
+    unsaved: "有未保存的修改。可以直接测试，保存这张卡后才会生效。",
     readersTitle: "读扫描件与录音",
     readersIntro:
       "扫描件、图片和录音没有可以直接解析的文字，各要一个读取模型。它们和对话模型分开配置，敏感文件可以留在自己的服务器上。读取模型配好之前传上来的文件会先等着，消息中心会提示；存好之后自动读。",
