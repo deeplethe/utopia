@@ -1934,7 +1934,7 @@ pub async fn vector_search(
     }
     let query_vec = Vector::from(embedding.to_vec());
     let mut tx = pool.begin().await?;
-    crate::vector_index::relaxed_order(pool, &mut tx).await?;
+    crate::vector_index::relaxed_order(&mut tx).await?;
     let rows: Vec<(Uuid,)> = sqlx::query_as(&format!(
         "WITH nearest AS MATERIALIZED (
              SELECT id, {distance} AS distance FROM chunks c

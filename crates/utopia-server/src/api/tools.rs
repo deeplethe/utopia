@@ -47,6 +47,11 @@ pub struct ToolCtx<'a> {
 }
 
 impl ToolCtx<'_> {
+    /// 工具的读走交互读的池子（有 `statement_timeout`）；`remember` 的写与数据源仍用 `state.pool`
+    pub(super) fn reads(&self) -> &sqlx::PgPool {
+        &self.state.interactive_pool
+    }
+
     /// 这一轮有没有来源清单：对话有，MCP 没有（MCP 的调用总带着令牌）。
     /// 图谱事实行上的 `[n]` 只在有清单时印（#935）——号码指向清单里的一条，
     /// 对一个手里没有清单的调用方没有意义，它从 `structuredContent` 的 `document_ids` 取出处
@@ -54,32 +59,41 @@ impl ToolCtx<'_> {
         self.via_token.is_none()
     }
 
-    /// 一段文字的向量，用这个工作区配的嵌入模型。没配、或调用失败时 None：
-    /// 图谱工具照常按子串走，向量只是第二阶段
-    pub async fn embed(&self, text: &str) -> Option<Vec<f32>> {
-        let settings = utopia_store::settings::get(&self.state.pool, self.workspace_id)
-            .await
-            .ok()
-            .flatten()?;
-        let client = crate::llm_util::embed_client(&settings)?;
-        match client.embed(&[text.to_string()]).await {
+    /// 一段文字的向量，用这个工作区配的嵌入模型。没配、或调用失败时 `Ok(None)`：
+    /// 图谱工具照常按子串走，向量只是第二阶段。读设置超时是 `Err`，见 [`optional_read`]
+    pub async fn embed(&self, text: &str) -> Result<Option<Vec<f32>>, String> {
+        let settings = optional_read(
+            utopia_store::settings::get(self.reads(), self.workspace_id).await,
+            "Embedding settings lookup",
+        )?
+        .flatten();
+        let Some(client) = settings.as_ref().and_then(crate::llm_util::embed_client) else {
+            return Ok(None);
+        };
+        Ok(match client.embed(&[text.to_string()]).await {
             Ok(mut v) if !v.is_empty() => Some(v.remove(0)),
             Ok(_) => None,
             Err(e) => {
                 tracing::warn!(error = %e, "嵌入失败，图谱工具按子串匹配");
                 None
             }
-        }
+        })
     }
 
     /// [`Self::embed`]，同一轮里同样的文字只嵌一次（见 [`ToolSink::embeddings`]）
-    pub async fn embed_once(&self, sink: &mut ToolSink, text: &str) -> Option<Vec<f32>> {
+    pub async fn embed_once(
+        &self,
+        sink: &mut ToolSink,
+        text: &str,
+    ) -> Result<Option<Vec<f32>>, String> {
         if let Some(vec) = sink.embeddings.get(text) {
-            return Some(vec.clone());
+            return Ok(Some(vec.clone()));
         }
-        let vec = self.embed(text).await?;
+        let Some(vec) = self.embed(text).await? else {
+            return Ok(None);
+        };
         sink.embeddings.insert(text.to_string(), vec.clone());
-        Some(vec)
+        Ok(Some(vec))
     }
 }
 
@@ -190,6 +204,30 @@ impl Step {
 
     pub(crate) fn json(self) -> serde_json::Value {
         serde_json::Value::Object(self.0)
+    }
+}
+
+/// 可有可无的读（引文、名字、排序、谓词对齐）：读不出来是 `None`，答案照给；读超时不能这样，
+/// 不然答案悄悄变薄，所以那时是 `Err(TIMED_OUT)`，调用方整次失败
+pub(super) fn optional_read<T>(
+    result: utopia_core::AppResult<T>,
+    what: &str,
+) -> Result<Option<T>, String> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.is_timeout() => Err(crate::error::TIMED_OUT.into()),
+        Err(e) => {
+            tracing::warn!(error = %e, "{what} failed");
+            Ok(None)
+        }
+    }
+}
+
+/// 读失败时告诉调用方的话：到了 `statement_timeout` 就说读超时了，不然用 `fallback`
+pub(super) fn read_failure(error: &utopia_core::AppError, fallback: &str) -> String {
+    match error.is_timeout() {
+        true => crate::error::TIMED_OUT.into(),
+        false => fallback.into(),
     }
 }
 
@@ -328,7 +366,7 @@ pub async fn search_chunks(
         Err(e) => {
             tracing::warn!(error = %e, "MCP chunk search failed");
             return ToolResult::new(
-                "Could not search the documents.".into(),
+                read_failure(&e, "Could not search the documents."),
                 Step::new("search", q, "failed").status("failed").json(),
             )
             .error();
@@ -406,32 +444,32 @@ pub async fn get_document(
         }
     };
     // 本库之外的 id 一律当作不存在——分不出「没有」和「不给你看」才是对的
-    let doc = match utopia_store::documents::find_in_kb(&ctx.state.pool, ctx.kb_id, id).await {
+    let doc = match utopia_store::documents::find_in_kb(ctx.reads(), ctx.kb_id, id).await {
         Ok(Some(doc)) => doc,
         Ok(None) => return refuse(Step::new("document", "?", "not found").status("not_found")),
         Err(e) => {
             tracing::warn!(error = %e, "MCP document lookup failed");
             return ToolResult::new(
-                "Could not read the document.".into(),
+                read_failure(&e, "Could not read the document."),
                 Step::new("document", "?", "failed").status("failed").json(),
             )
             .error();
         }
     };
-    let chunks =
-        match utopia_store::documents::chunks_in_document(&ctx.state.pool, ctx.kb_id, id).await {
-            Ok(chunks) => chunks,
-            Err(e) => {
-                tracing::warn!(error = %e, "MCP document chunk read failed");
-                return ToolResult::new(
-                    "Could not read the document.".into(),
-                    Step::new("document", doc.filename, "failed")
-                        .status("failed")
-                        .json(),
-                )
-                .error();
-            }
-        };
+    let chunks = match utopia_store::documents::chunks_in_document(ctx.reads(), ctx.kb_id, id).await
+    {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            tracing::warn!(error = %e, "MCP document chunk read failed");
+            return ToolResult::new(
+                read_failure(&e, "Could not read the document."),
+                Step::new("document", doc.filename, "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
+    };
 
     let mut lines = Vec::new();
     let mut skip = offset;
@@ -549,24 +587,22 @@ pub async fn search_docs(
 /// 这个库的判据。**把阈值原样给出来**——模型要能解释「凭什么算含气井」，
 /// 而不是猜一个听起来合理的门槛。
 pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
-    let Ok(rules) = utopia_store::business_rules::list(&ctx.state.pool, ctx.kb_id).await else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
+    let failed = |e: utopia_core::AppError| {
+        ToolResult::new(
+            read_failure(&e, "Could not read the rules."),
             Step::new("tool", "list_rules", "failed")
                 .status("failed")
                 .json(),
         )
-        .error();
+        .error()
     };
-    let Ok(axioms) = utopia_store::reasoning::active_axiom_rules(&ctx.state.pool, ctx.kb_id).await
-    else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
-            Step::new("tool", "list_rules", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    let rules = match utopia_store::business_rules::list(ctx.reads(), ctx.kb_id).await {
+        Ok(rules) => rules,
+        Err(e) => return failed(e),
+    };
+    let axioms = match utopia_store::reasoning::active_axiom_rules(ctx.reads(), ctx.kb_id).await {
+        Ok(axioms) => axioms,
+        Err(e) => return failed(e),
     };
     if rules.is_empty() && axioms.is_empty() {
         return ToolResult::new(
@@ -579,20 +615,15 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
         .filter(|r| r["conclusion"] == "computed")
         .map(|r| &r["conclude_expr"])
         .collect();
-    let Ok(descriptions) = utopia_store::business_rules::describe_expressions(
-        &ctx.state.pool,
+    let descriptions = match utopia_store::business_rules::describe_expressions(
+        ctx.reads(),
         ctx.kb_id,
         &expressions,
     )
     .await
-    else {
-        return ToolResult::new(
-            "Could not read the rules.".to_string(),
-            Step::new("tool", "list_rules", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    {
+        Ok(descriptions) => descriptions,
+        Err(e) => return failed(e),
     };
     let mut descriptions = descriptions.into_iter();
     let mut text = rules
@@ -683,14 +714,9 @@ pub async fn list_rules(ctx: &ToolCtx<'_>) -> ToolResult {
     }
     if !axioms.is_empty() {
         // 声明存在不等于本库正在据此派生；关闭开关时仍列定义，但必须说明没有执行。
-        let Ok(kb) = utopia_store::kbs::get(&ctx.state.pool, ctx.kb_id).await else {
-            return ToolResult::new(
-                "Could not read the rules.".to_string(),
-                Step::new("tool", "list_rules", "failed")
-                    .status("failed")
-                    .json(),
-            )
-            .error();
+        let kb = match utopia_store::kbs::get(ctx.reads(), ctx.kb_id).await {
+            Ok(kb) => kb,
+            Err(e) => return failed(e),
         };
         text.push_str(if kb.materialize_inferences {
             "\n\nOntology axioms (from property declarations):\n"
@@ -734,16 +760,25 @@ pub async fn rule_matches(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolRe
         );
     };
     let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
-    let Ok((rows, total)) =
-        utopia_store::business_rules::matches(&ctx.state.pool, ctx.kb_id, rule_id, limit, 0).await
-    else {
-        return ToolResult::new(
-            "Could not read what that rule marks.".to_string(),
-            Step::new("tool", "rule_matches", "failed")
-                .status("failed")
-                .json(),
-        )
-        .error();
+    let (rows, total) = match utopia_store::business_rules::matches(
+        ctx.reads(),
+        ctx.kb_id,
+        rule_id,
+        limit,
+        0,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(e) => {
+            return ToolResult::new(
+                read_failure(&e, "Could not read what that rule marks."),
+                Step::new("tool", "rule_matches", "failed")
+                    .status("failed")
+                    .json(),
+            )
+            .error();
+        }
     };
     if rows.is_empty() {
         return ToolResult::new(
@@ -866,7 +901,7 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
     });
     let kinds = kinds.filter(|k: &Vec<String>| !k.is_empty());
     let mut rows = match utopia_store::graph::graph_changes(
-        &ctx.state.pool,
+        ctx.reads(),
         ctx.kb_id,
         since,
         until,
@@ -881,7 +916,7 @@ pub async fn changes(ctx: &ToolCtx<'_>, args: &serde_json::Value) -> ToolResult 
         Err(e) => {
             tracing::warn!(error = %e, "Graph changes lookup failed");
             return ToolResult::new(
-                "Could not read the graph changes.".into(),
+                read_failure(&e, "Could not read the graph changes."),
                 Step::new("changes", window, "failed")
                     .status("failed")
                     .json(),

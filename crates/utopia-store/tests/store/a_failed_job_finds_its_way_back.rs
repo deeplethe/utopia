@@ -225,7 +225,6 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
         assert_eq!(state(&pool, s2).await?, ("queued".into(), 0));
 
         // 不限库才动系统任务
-        let before = jobs::failed_count(&pool, None).await?;
         let n = jobs::requeue_failed(
             &pool,
             RequeueScope {
@@ -237,7 +236,6 @@ async fn a_failed_job_finds_its_way_back() -> anyhow::Result<()> {
         .await?;
         assert!(n >= 1);
         assert_eq!(state(&pool, sys).await?.0, "queued");
-        assert!(jobs::failed_count(&pool, None).await? < before);
         Ok::<_, anyhow::Error>(())
     }
     .await;

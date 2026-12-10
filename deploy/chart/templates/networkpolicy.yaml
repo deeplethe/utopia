@@ -1,0 +1,77 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $policy := .Values.networkPolicy }}
+{{- $cloudnativepg := eq .Values.database.mode "cloudnativepg" }}
+{{- $databasePods := printf "cnpg.io/cluster: %s-db" .Release.Name }}
+{{- if not (or $cloudnativepg $policy.databaseTo) }}
+{{- fail "networkPolicy.databaseTo is required with database.mode=external" }}
+{{- end }}
+# Selecting the server pod for both directions denies whatever is not listed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "utopia.labels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  {{- with $policy.ingressFrom }}
+  ingress:
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - { protocol: TCP, port: 1516 }
+  {{- end }}
+  egress:
+    - to:
+        {{- toYaml $policy.dnsTo | nindent 8 }}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        {{- if $cloudnativepg }}
+        - podSelector:
+            matchLabels: { {{ $databasePods }} }
+        {{- else }}
+        {{- toYaml $policy.databaseTo | nindent 8 }}
+        {{- end }}
+      ports:
+        - { protocol: TCP, port: {{ ternary 5432 $policy.databasePort $cloudnativepg }} }
+    {{- with $policy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- if $cloudnativepg }}
+---
+# The database pods answer the server, each other (replication) and the
+# operator, which reads their status on 8000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-db
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: { {{ $databasePods }} }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "utopia.labels" . | nindent 14 }}
+        - podSelector:
+            matchLabels: { {{ $databasePods }} }
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: {{ $policy.cloudnativepgOperatorNamespace }} }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: cloudnative-pg }
+      ports:
+        - { protocol: TCP, port: 8000 }
+        - { protocol: TCP, port: 5432 }
+{{- end }}
+{{- end }}
