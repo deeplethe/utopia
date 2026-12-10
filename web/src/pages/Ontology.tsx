@@ -2518,15 +2518,6 @@ function ImportPanel({
   const pick = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  // 导出本体要 Admin 起步（与整库导出同一道门，任务 13）。列表接口不带
-  // my_role，这里单拉一次详情——本体页本来就要知道自己能不能导出
-  const kbDetail = useQuery({
-    queryKey: ["kbOne", kbId],
-    queryFn: () => api.kbDetail(kbId),
-    enabled: !!kbId,
-  });
-  const canExport = ["admin", "owner"].includes(kbDetail.data?.my_role ?? "");
-
   const exportOntology = () => {
     window.open(
       `/api/v1/kbs/${kbId}/export?format=turtle&scope=ontology`,
@@ -2736,22 +2727,19 @@ function ImportPanel({
         </div>
       )}
 
-      {/* 本体导出（任务 5）：与导入同一份契约的两端。admin/owner 才看得到
-          这张卡，后端同一道门（Role::Admin 起步，任务 13） */}
-      {canExport && (
-        <div className="mt-4">
-          <SettingsCard
-            title={S.ontology.exportTitle}
-            hint={S.ontology.exportHint}
-            action={
-              <Button variant="secondary" size="sm" onClick={exportOntology}>
-                <Download size={14} />
-                {S.ontology.exportAction}
-              </Button>
-            }
-          />
-        </div>
-      )}
+      {/* 本体导出：与导入同一份契约的两端。可见性与设置页的整库导出一致 */}
+      <div className="mt-4">
+        <SettingsCard
+          title={S.ontology.exportTitle}
+          hint={S.ontology.exportHint}
+          action={
+            <Button variant="secondary" size="sm" onClick={exportOntology}>
+              <Download size={14} />
+              {S.ontology.exportAction}
+            </Button>
+          }
+        />
+      </div>
 
       {/* 谁在什么时候拿哪个文件动过本体，以及那一次到底进来了什么 */}
       <ImportHistory kbId={kbId} />
