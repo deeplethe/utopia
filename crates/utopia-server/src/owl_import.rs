@@ -598,6 +598,23 @@ pub async fn apply(
         .iter()
         .map(|p| (p.iri.as_str(), p))
         .collect();
+    // 一个类 IRI 落在哪个类上。**两处都用它**：关系与属性的 domain/range 走同一条
+    // 规则，少查一处就会让「预览说会建、落库时丢掉」这种事发生（#222 那次就是
+    // 关系这边丢 domain，属性这边又丢了一次）
+    //
+    // **库里已有的类也算数。** 从前只认本文件里的类，于是 W3C Org 的
+    // `headOf rdfs:domain foaf:Agent` 在 FOAF 已经装好的库里照样丢 domain，
+    // 而没有 domain 的谓词根本判不出方向（#222）
+    let resolve = |iris: &[String]| -> Vec<Uuid> {
+        iris.iter()
+            .filter_map(|i| {
+                id_of
+                    .get(i)
+                    .copied()
+                    .or_else(|| existing_by_iri.get(i).copied())
+            })
+            .collect()
+    };
     // 关系。此前 apply 完全跳过它们——预览却在关系那行写着"N new"，
     // 承诺了不会发生的事。这与今天修掉的 key 撞车缺陷是同一种。
     //
@@ -621,20 +638,6 @@ pub async fn apply(
         };
         // domain/range 指向没被建出来的类时只丢那一个，不丢整条关系：
         // 关系不像属性那样必须挂在类上，没有 domain 就是"不限主语类型"。
-        //
-        // **库里已有的类也算数。** 从前只认本文件里的类，于是 W3C Org 的
-        // `headOf rdfs:domain foaf:Agent` 在 FOAF 已经装好的库里照样丢 domain，
-        // 而没有 domain 的谓词根本判不出方向（#222）
-        let resolve = |iris: &[String]| -> Vec<Uuid> {
-            iris.iter()
-                .filter_map(|i| {
-                    id_of
-                        .get(i)
-                        .copied()
-                        .or_else(|| existing_by_iri.get(i).copied())
-                })
-                .collect()
-        };
         let domains = resolve(&p.domains);
         let ranges = resolve(&p.ranges);
 
@@ -770,11 +773,11 @@ pub async fn apply(
         }
         // 计划阶段判为可解析、落库时却没有 id 的（类被跳过或更新失败）自然落选；
         // 全落选就不建，而不是造一个挂空的属性
-        let domain_ids: Vec<Uuid> = p
-            .domains
-            .iter()
-            .filter_map(|iri| id_of.get(iri).copied())
-            .collect();
+        //
+        // **和关系走同一个 `resolve`**：只查 `id_of` 的话，domain 类是「文件里
+        // 没有、库里已经有」的那些（一份挂在现成本体上的小词表，全是这种）就查不
+        // 到，属性被悄悄丢掉——而计划阶段是算它们可解析的，预览说的是「会建」
+        let domain_ids = resolve(&p.domains);
         if domain_ids.is_empty() {
             continue;
         }
@@ -931,6 +934,23 @@ mes:manager
     rdfs:range mes:concept .
 "#;
 
+    /// 只有属性、它的 domain 类**不在这个文件里**的那一份。
+    ///
+    /// 这是常见情形：一份厂商的小词表挂在一套已经装好的本体上。
+    /// 那套本体的类在库里，IRI 也在，但这份文件没有重说它。
+    /// 属性是**新的**——前一份文件里没有它，所以它只能靠这一次导入建出来
+    const TTL_PROPERTY_ONLY: &[u8] = br#"@prefix mes: <https://example.org/mes#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+mes:concept_cost
+    a owl:DatatypeProperty ;
+    rdfs:label "concept cost" ;
+    rdfs:domain mes:concept ;
+    rdfs:range xsd:decimal .
+"#;
+
     struct Fixture {
         pool: sqlx::PgPool,
         state: crate::state::AppState,
@@ -1084,6 +1104,63 @@ mes:manager
             assert!(!attr.functional, "文件不再说单值，库里那条也不该是单值");
             let rel = property(&f.pool, f.kb, "manager").await?;
             assert!(rel.functional, "关系新加的单值声明要落下去");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(f.org)
+            .execute(&f.pool)
+            .await?;
+        run
+    }
+
+    /// **属性要能挂在库里已有的类上。**
+    ///
+    /// 计划阶段把「文件里没有、但库里已经有」的类算作可解析（`resolvable` 里并进了
+    /// `e_by_iri`），落库时却只查 `id_of`——那是**这次导入动过**的类。于是预览说
+    /// 「会建」，落库时那条属性被悄悄丢掉：一份只声明属性的文件，导进一个已经有
+    /// 那套本体的库，属性一条也进不去，而且摘要里连「跳过」都不报。
+    ///
+    /// 关系的 domain/range 两边都查（`id_of` 与 `existing_by_iri`），属性这边少查一处
+    #[tokio::test]
+    async fn an_attribute_lands_on_a_class_the_base_already_has() -> anyhow::Result<()> {
+        let Some(f) = fixture().await? else {
+            return Ok(());
+        };
+        let run = async {
+            // 先把那个类装进库里
+            apply(&f.state, f.kb, f.user, None, "vocab.ttl", TTL).await?;
+            assert!(
+                utopia_store::graph::entity_types(&f.pool, f.kb)
+                    .await?
+                    .iter()
+                    .any(|c| c.iri.as_deref() == Some("https://example.org/mes#concept")),
+                "那个类在库里，且带着 IRI"
+            );
+
+            // 再导一份只声明属性、不重说那个类的文件
+            let (_id, plan) = apply(
+                &f.state,
+                f.kb,
+                f.user,
+                None,
+                "vendor.ttl",
+                TTL_PROPERTY_ONLY,
+            )
+            .await?;
+            let planned = plan
+                .attributes
+                .iter()
+                .find(|a| a.key == "concept_cost")
+                .expect("计划里有那条属性");
+            assert_ne!(planned.disposition, Disposition::KeyTaken, "计划说它要建");
+
+            let attr = property(&f.pool, f.kb, "concept_cost").await?;
+            assert_eq!(
+                attr.datatype.as_deref(),
+                Some("number"),
+                "属性要真的落在库里已有的那个类上"
+            );
             Ok::<_, anyhow::Error>(())
         }
         .await;
