@@ -1,6 +1,6 @@
 # 0077 · A property may say how its value is shown
 
-- **Status**: Proposed · 2026-11-29 · open: the parse, store, serve and export cut, then the panel
+- **Status**: In progress · 2026-12-10 · the parse, store, serve and export cut built (migration 0131) · open: the panel
 - **Written**: 2026-11-29 (conventions in the [README](README.md))
 - **Related**: [0031](0031-an-event-holds-at-the-moment-it-names.md) reads `utopia:temporal` from the file and writes it back on export, and this record uses the same door. [0001](0001-ontology-import-and-governance.md) makes an annotation the import does not consume a report, not an error. [0073](0073-a-scenario-pack-is-a-vocabulary-with-its-questions.md) is where the navigation half may belong. From [#1482](https://github.com/deeplethe/utopia/issues/1482).
 

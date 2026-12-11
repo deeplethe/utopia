@@ -1,0 +1,51 @@
+{{- if .Values.alerts.enabled }}
+{{- $namespace := .Release.Namespace }}
+{{- $volumes := printf "{namespace=%q, persistentvolumeclaim=~\"%s-(data|db-.*)\"}" $namespace .Release.Name }}
+{{- $jobs := "sum(rate(utopia_jobs_completed_total%s[30m]))" }}
+{{- $calls := "sum(rate(utopia_llm_call_duration_seconds_count%s[30m]))" }}
+# The utopia_* names are the server's OTLP metrics as Prometheus writes them:
+# dots become underscores, with the unit and _total added.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+    {{- with .Values.alerts.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ .Release.Name }}
+      rules:
+        - alert: UtopiaNotReady
+          expr: kube_deployment_status_replicas_available{namespace={{ $namespace | quote }}, deployment={{ .Release.Name | quote }}} < 1
+          for: 15m
+          labels: { severity: critical }
+          annotations:
+            summary: The Utopia server has not been ready for 15 minutes.
+        - alert: UtopiaVolumeFilling
+          expr: kubelet_volume_stats_used_bytes{{ $volumes }} / kubelet_volume_stats_capacity_bytes{{ $volumes }} > 0.85
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: {{ "Volume {{ $labels.persistentvolumeclaim }} is {{ $value | humanizePercentage }} full." | quote }}
+        - alert: UtopiaJobsWaiting
+          expr: max by (lane) (utopia_jobs_queue_oldest_wait_seconds) > {{ .Values.alerts.oldestWaitSeconds }}
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: {{ "The oldest queued job in lane {{ $labels.lane }} has waited {{ $value | humanizeDuration }}." | quote }}
+        - alert: UtopiaJobsFailing
+          expr: {{ printf $jobs "{outcome=\"failed\"}" }} / {{ printf $jobs "" }} > 0.2
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: {{ "{{ $value | humanizePercentage }} of background jobs failed in the last 30 minutes." | quote }}
+        - alert: UtopiaModelCallsFailing
+          expr: {{ printf $calls "{outcome!~\"ok|cancelled\"}" }} / {{ printf $calls "" }} > 0.2
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: {{ "{{ $value | humanizePercentage }} of model calls failed in the last 30 minutes." | quote }}
+{{- end }}

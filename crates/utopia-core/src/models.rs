@@ -682,6 +682,8 @@ pub struct RelationTypeView {
     /// attribute 专用：text | number | date | bool
     pub datatype: Option<String>,
     pub unit: Option<String>,
+    /// 属性的显示方式（0077）：`{}` = 没有；只有面板读它
+    pub display: serde_json::Value,
     pub usage: i64,
 }
 

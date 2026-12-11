@@ -1,0 +1,15 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+# One replica: no voluntary eviction is allowed, so a node drain waits for a
+# person to delete the pod.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "utopia.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "utopia.labels" . | nindent 6 }}
+{{- end }}

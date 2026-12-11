@@ -215,23 +215,43 @@ jobs:
             exit 1
           fi
           grep -F "networkPolicy.databaseTo is required with database.mode=external" <<<"$out"
+      - name: Render with External Secrets but a missing setting fails
+        run: |
+          external=externalSecrets.enabled=true,externalSecrets.secretStoreRef.name=vault
+          while IFS='|' read -r settings message; do
+            if out=$(helm template utopia deploy/chart --set "$settings" 2>&1); then
+              echo "::error::helm template succeeded with $settings"
+              exit 1
+            fi
+            grep -F "$message" <<<"$out"
+          done <<EOF
+          database.existingSecret=utopia-db,externalSecrets.enabled=true,externalSecrets.databaseUrl.key=utopia/db|externalSecrets.secretStoreRef.name is required
+          database.existingSecret=utopia-db,$external|externalSecrets.databaseUrl.key is required with database.mode=external
+          database.url=postgres://utopia@db:5432/utopia,$external,externalSecrets.databaseUrl.key=utopia/db|database.existingSecret is required with externalSecrets.enabled
+          database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role,$external|externalSecrets.appRolePassword.key is required with database.mode=cloudnativepg
+          database.mode=cloudnativepg,$external,externalSecrets.appRolePassword.key=utopia/role|database.cloudnativepg.existingSecret is required with externalSecrets.enabled
+          database.existingSecret=utopia-db,$external,externalSecrets.databaseUrl.key=utopia/db,externalSecrets.secretKey.key=utopia/key|keys.existingSecret is required with externalSecrets.secretKey or jwtSecret
+          EOF
       - name: Install kubeconform
         run: |
           curl -sSfLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
           echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tar.gz" | sha256sum -c
           sudo tar -xzf kubeconform.tar.gz -C /usr/local/bin kubeconform
-      # CloudNativePG 的 Cluster 用 datreeio/CRDs-catalog 固定提交里的 schema 校验
+      # CloudNativePG、External Secrets、Prometheus operator 的资源用 datreeio/CRDs-catalog 固定提交里的 schema 校验
       - name: Render and validate
         run: |
           set -o pipefail
           crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/a156431e79b70bc42c4a280a90abc1d5f1045e69/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          optional=nodeSelector.pool=apps,tolerations[0].key=dedicated,tolerations[0].operator=Exists,affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].key=pool,affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=Exists,priorityClassName=high,podDisruptionBudget.enabled=true,alerts.enabled=true,alerts.labels.release=prometheus,externalSecrets.enabled=true,externalSecrets.secretStoreRef.name=vault
           for settings in \
             "database.url=postgres://utopia@db:5432/utopia" \
             "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,ingress.enabled=true,ingress.tlsSecretName=utopia-tls" \
             "database.mode=cloudnativepg" \
             "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role" \
             "database.url=postgres://utopia@db:5432/utopia,networkPolicy.enabled=true,networkPolicy.databaseTo[0].ipBlock.cidr=10.0.0.5/32" \
-            "database.mode=cloudnativepg,networkPolicy.enabled=true,networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=ingress-nginx,networkPolicy.extraEgress[0].to[0].ipBlock.cidr=0.0.0.0/0,networkPolicy.extraEgress[0].ports[0].port=443"; do
+            "database.mode=cloudnativepg,networkPolicy.enabled=true,networkPolicy.ingressFrom[0].namespaceSelector.matchLabels.name=ingress-nginx,networkPolicy.extraEgress[0].to[0].ipBlock.cidr=0.0.0.0/0,networkPolicy.extraEgress[0].ports[0].port=443" \
+            "database.existingSecret=utopia-db,keys.existingSecret=utopia-keys,externalSecrets.databaseUrl.key=utopia/db,externalSecrets.databaseUrl.property=url,externalSecrets.migrationUrl.key=utopia/migration,externalSecrets.jwtSecret.key=utopia/jwt,$optional" \
+            "database.mode=cloudnativepg,database.cloudnativepg.existingSecret=utopia-db-role,database.cloudnativepg.affinity.nodeSelector.pool=db,database.cloudnativepg.backup.objectStore.destinationPath=s3://bucket/utopia,database.cloudnativepg.backup.objectStore.s3Credentials.accessKeyId.name=utopia-backup,database.cloudnativepg.backup.objectStore.s3Credentials.accessKeyId.key=id,database.cloudnativepg.backup.objectStore.s3Credentials.secretAccessKey.name=utopia-backup,database.cloudnativepg.backup.objectStore.s3Credentials.secretAccessKey.key=secret,externalSecrets.appRolePassword.key=utopia/role,$optional"; do
             helm template utopia deploy/chart --set "$settings" \
               | kubeconform -strict -summary -schema-location default -schema-location "$crds"
           done
