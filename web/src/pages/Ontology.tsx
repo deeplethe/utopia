@@ -41,6 +41,7 @@ import {
   type UniquenessCandidate,
 } from "../api";
 import { OntologyTables, treeParent } from "./ontologyTables";
+import { attributeDetails } from "./ontologyImportPreview";
 import { S } from "../i18n";
 import { useKb } from "../kb";
 import { toast } from "../toast";
@@ -2662,6 +2663,7 @@ function ImportPanel({
                 <PlanRow
                   label={S.ontology.importAttributes}
                   items={plan.attributes}
+                  details={attributeDetails(plan.attributes)}
                 />
               </div>
 
@@ -3012,10 +3014,14 @@ function PlanRow({
   label,
   items,
   note,
+  details,
 }: {
   label: string;
   items: PlannedItem[];
   note?: string;
+  /** 每一条「不会按文件说的那样建」的说明。
+   *  **预览要把话说全**：只给一个数字（「跳过 3」），人不知道该改本体的哪里 */
+  details?: { key: string; reason: string }[];
 }) {
   if (items.length === 0) return null;
   const n = (d: PlannedItem["disposition"]) =>
@@ -3041,6 +3047,25 @@ function PlanRow({
         </span>
       </div>
       {note && <p className="mt-1 text-fine text-ink-2">{note}</p>}
+      {details && details.length > 0 && (
+        <Disclosure
+          className="mt-1"
+          summary={S.ontology.importAttrDiffers(details.length)}
+        >
+          <ul className="mt-1 space-y-1">
+            {details.map((d) => (
+              <li
+                key={d.key}
+                className="flex items-baseline gap-2 text-fine text-ink-2"
+              >
+                <span className="font-mono truncate">{d.key}</span>
+                <span>{d.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </Disclosure>
+      )}
     </div>
   );
 }
+

@@ -1631,6 +1631,20 @@ export const zh: Strings = {
       domain_skipped: "它的域类也被跳过了",
       unknown_domain: "域类不在这个库里",
     } as Record<string, string | undefined>,
+    /** 属性这一条的去向。**预览要把话说全**：
+     *  只给一个数字（「跳过 3」），人不知道该改本体的哪里——域没写、域不在这个
+     *  库里、值域用不了，三种要改的地方不一样 */
+    importAttrOutcome: {
+      datatype: "按文件说的类型建",
+      no_range: "没写值域，按文本建",
+      degraded_to_text: "值域表达不了，降级成文本",
+      unusable_range: "值域不能当数据类型，不建",
+      no_domain: "没有域——没说它属于哪个类，不建",
+      domain_skipped: "它的域类也被跳过了，不建",
+      unknown_domain: "域类不在这个库里，不建",
+    } as Record<string, string | undefined>,
+    /** 「这几条与文件说的不一样」的清单 */
+    importAttrDiffers: (n: number) => `${n} 条与文件说的不一样`,
     importNoHistory: "还没有导入过。",
     importBy: (who: string, when: string) => `${who} · ${when}`,
     importSize: (bytes: number) =>
