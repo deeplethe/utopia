@@ -1844,6 +1844,21 @@ export const en = {
       domain_skipped: "its domain class was skipped too",
       unknown_domain: "domain class is not in this base",
     } as Record<string, string | undefined>,
+    /** Where one attribute ends up. **The preview has to say it all**:
+     *  a bare count ("3 skipped") does not tell a person which part of the
+     *  ontology to change — no domain, domain class elsewhere, unusable range */
+    importAttrOutcome: {
+      datatype: "built with the type the file declares",
+      no_range: "no range declared, built as text",
+      degraded_to_text: "range cannot be expressed, degraded to text",
+      unusable_range: "range cannot be a value type, not built",
+      no_domain: "no domain — it never says which class it belongs to, not built",
+      domain_skipped: "its domain class was skipped too, not built",
+      unknown_domain: "domain class is not in this base, not built",
+    } as Record<string, string | undefined>,
+    /** The list of "these land differently than the file says" */
+    importAttrDiffers: (n: number) =>
+      `${n} land differently than the file says`,
     importNoHistory: "No imports yet.",
     importBy: (who: string, when: string) => `${who} · ${when}`,
     importSize: (bytes: number) =>
