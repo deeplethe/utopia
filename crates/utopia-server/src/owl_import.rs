@@ -138,6 +138,38 @@ fn attr_datatype(note: &AttrNote) -> Option<&'static str> {
     }
 }
 
+/// 一条**对象关系**落库时的那一组 OWL 公理。
+///
+/// 与 [`attribute_axioms`] 分开：两者写的不是同一份声明，分开写就不会分叉。
+/// 新建与重导入两条路共用它——两条路各写一次就迟早分叉，而分叉的后果是
+/// 「文件里说了单值，库里那条不是」
+fn axioms_of(p: &ontology_rdf::OwlProperty) -> utopia_store::ontology::Axioms {
+    utopia_store::ontology::Axioms {
+        functional: p.functional,
+        inverse_functional: p.inverse_functional,
+        transitive: p.transitive,
+        symmetric: p.symmetric,
+        asymmetric: p.asymmetric,
+        irreflexive: p.irreflexive,
+    }
+}
+
+/// 一条**数据属性**落库时的那一组 OWL 公理。
+///
+/// **只有函数性有意义**：其余那几条说的都是**实体之间**的边，而属性的宾语是
+/// 字面值。`owl:InverseFunctionalProperty` 落在数据属性上没有意义——字面值
+/// 不会被「占用」
+fn attribute_axioms(p: &ontology_rdf::OwlProperty) -> utopia_store::ontology::Axioms {
+    utopia_store::ontology::Axioms {
+        functional: p.functional,
+        inverse_functional: false,
+        transitive: false,
+        symmetric: false,
+        asymmetric: false,
+        irreflexive: false,
+    }
+}
+
 impl ImportPlan {
     /// 建不出来的属性，按原因分组计数。**预览里报总数是不够的**——
     /// "54 个属性"读不出那是都会建还是一个都不建，而实际上取决于原因。
@@ -616,6 +648,8 @@ pub async fn apply(
                 &domains,
                 &ranges,
                 p.temporal.as_deref(),
+                p.unit.as_deref(),
+                axioms_of(p),
             )
             .await?
             {
@@ -640,6 +674,7 @@ pub async fn apply(
             // 本体用 `utopia:temporal` 说了的照它说的（0031）；没说的是 state
             temporal: p.temporal.as_deref().unwrap_or("state").to_string(),
             display: serde_json::json!({}),
+            unit: p.unit.clone(),
         });
         pending_links.push((p.key.clone(), domains, ranges));
     }
@@ -651,6 +686,10 @@ pub async fn apply(
     // 一遍过只能处理「父属性恰好排在前面」的文件，而 RDF 三元组没有顺序。
     //
     // 新建的与已存在的都收：一份本体重导时，这两条声明可能是这次才加上的
+    //
+    // **只收关系，不收属性**：库里不让属性带逆与父属性（`validate_property_links`：
+    // 「An attribute cannot have an inverse or a super-property」），所以属性那边
+    // 本来就没有这两条声明要搬
     let mut inv_pairs: Vec<(String, String)> = Vec::new();
     let mut sub_pairs: Vec<(String, String)> = Vec::new();
     for item in &plan.relations {
@@ -688,6 +727,7 @@ pub async fn apply(
     // **这里只执行，不重新判断**——两处各判一次就会分叉，而分叉意味着
     // 预览说的和实际做的不是一回事
     let mut created_attrs = 0usize;
+    let mut updated_attrs = 0usize;
     let mut new_attrs: Vec<utopia_store::ontology::BulkRelation> = Vec::new();
     let mut pending_attr_domains: Vec<(String, Vec<Uuid>)> = Vec::new();
     let mut attr_displays: Vec<(&str, &serde_json::Value)> = Vec::new();
@@ -707,6 +747,27 @@ pub async fn apply(
         let Some(dt) = attr_datatype(note) else {
             continue;
         };
+        // **已按 IRI 认下的属性走更新**：它已经在库里了，批量插入那句
+        // `ON CONFLICT DO NOTHING` 碰不到它——不单独更新，它就一直停在旧值上：
+        // 文件里说了单值、说了收什么类型的值、说了单位，库里那条都还是旧的。
+        // 而预览说的是「会更新 N」
+        if item.disposition == Disposition::Update {
+            if utopia_store::ontology::update_attribute_from_import(
+                &state.pool,
+                kb_id,
+                &p.iri,
+                &p.label,
+                &p.description,
+                dt,
+                p.unit.as_deref(),
+                attribute_axioms(p),
+            )
+            .await?
+            {
+                updated_attrs += 1;
+            }
+            continue;
+        }
         // 计划阶段判为可解析、落库时却没有 id 的（类被跳过或更新失败）自然落选；
         // 全落选就不建，而不是造一个挂空的属性
         let domain_ids: Vec<Uuid> = p
@@ -736,6 +797,7 @@ pub async fn apply(
             // 属性建成 state，页面也不给别的选（0031 的「未决」里那一条）
             temporal: "state".to_string(),
             display: p.display.clone().unwrap_or_else(|| serde_json::json!({})),
+            unit: p.unit.clone(),
         });
         pending_attr_domains.push((p.key.clone(), domain_ids));
     }
@@ -767,6 +829,7 @@ pub async fn apply(
         "relations_updated": updated_rels,
         "attributes_seen": plan.attributes.len(),
         "attributes_created": created_attrs,
+        "attributes_updated": updated_attrs,
         "attributes_skipped": plan.attr_skips(),
         "classes_without_description": plan.classes_without_description,
         "functional_relations": plan.functional_relations,
@@ -813,4 +876,221 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一份带单位、带单值声明的最小 TTL。
+    ///
+    /// **值类型用 `xsd:decimal`**：string 读回来是 `text`，而「没写值域」的兜底
+    /// 也是 `text`——用它断言，缺了 `rdfs:range` 的导出照样能过，测的就不是那一件事了
+    const TTL: &[u8] = br#"@prefix mes: <https://example.org/mes#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+mes:concept a owl:Class .
+
+mes:concept_revenue
+    a owl:DatatypeProperty, owl:FunctionalProperty ;
+    rdfs:label "concept revenue" ;
+    rdfs:domain mes:concept ;
+    rdfs:range xsd:decimal ;
+    utopia:unit "USD millions" .
+
+mes:manager
+    a owl:ObjectProperty ;
+    rdfs:label "manager" ;
+    rdfs:domain mes:concept ;
+    rdfs:range mes:concept .
+"#;
+
+    /// 同一个文件，只是关系多了单值声明、单位改了说法、值类型换了
+    const TTL_CHANGED: &[u8] = br#"@prefix mes: <https://example.org/mes#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+mes:concept a owl:Class .
+
+mes:concept_revenue
+    a owl:DatatypeProperty ;
+    rdfs:label "concept revenue" ;
+    rdfs:domain mes:concept ;
+    rdfs:range xsd:string ;
+    utopia:unit "USD thousands" .
+
+mes:manager
+    a owl:ObjectProperty, owl:FunctionalProperty ;
+    rdfs:label "manager" ;
+    rdfs:domain mes:concept ;
+    rdfs:range mes:concept .
+"#;
+
+    struct Fixture {
+        pool: sqlx::PgPool,
+        state: crate::state::AppState,
+        org: Uuid,
+        kb: Uuid,
+        /// 往返测试要用的空库
+        target: Uuid,
+        user: Uuid,
+    }
+
+    /// 建两个库（源库与空库）与一个用户。**邮箱带上这次的用户 id**：同一个库跑
+    /// 两遍时，上一次留下的账号还在，撞上「在职账号唯一」那条索引
+    async fn fixture() -> anyhow::Result<Option<Fixture>> {
+        let Some(url) = utopia_store::test_db::url() else {
+            return Ok(None);
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        utopia_store::db::migrate(&pool).await?;
+        let (org, workspace, kb, target, user) = (
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        );
+        // Only locally generated UUIDs are interpolated into this fixture.
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','ontology-roundtrip');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{workspace}','{org}','ontology-roundtrip');
+             INSERT INTO knowledge_bases(id,workspace_id,name)
+                 VALUES ('{kb}','{workspace}','ontology-roundtrip'),
+                        ('{target}','{workspace}','ontology-roundtrip-empty');
+             INSERT INTO users(id,org_id,email,password_hash,display_name)
+                 VALUES ('{user}','{org}','roundtrip-{user}@example.test','x','roundtrip');"
+        ))
+        .execute(&pool)
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let config = utopia_core::config::AppConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let search = std::sync::Arc::new(utopia_search::SearchIndex::open(
+            &dir.path().join("search"),
+        )?);
+        Ok(Some(Fixture {
+            state: crate::state::AppState::new(pool.clone(), &config, search, "test-only".into()),
+            pool,
+            org,
+            kb,
+            target,
+            user,
+        }))
+    }
+
+    /// 库里那条属性/关系（按 key）
+    async fn property(
+        pool: &sqlx::PgPool,
+        kb: Uuid,
+        key: &str,
+    ) -> anyhow::Result<utopia_core::models::RelationType> {
+        utopia_store::graph::relation_types(pool, kb)
+            .await?
+            .into_iter()
+            .find(|r| r.key == key)
+            .ok_or_else(|| anyhow::anyhow!("库里没有 {key}"))
+    }
+
+    /// 把一个库的本体导成 Turtle 字节
+    async fn export_ontology(pool: &sqlx::PgPool, kb_id: Uuid) -> anyhow::Result<Vec<u8>> {
+        let mut tx = pool.begin().await?;
+        let classes = utopia_store::export::classes(&mut tx, kb_id).await?;
+        let relations = utopia_store::export::relations(&mut tx, kb_id).await?;
+        tx.commit().await?;
+        let names = crate::rdf::Names::new(kb_id, None).map_err(anyhow::Error::msg)?;
+        let vocab = crate::rdf::vocabulary(&names, &classes, &relations);
+        let buf = crate::rdf::SharedBuf::default();
+        let mut sink = crate::rdf::Sink::new(crate::rdf::Format::Turtle, buf.clone());
+        for c in &classes {
+            crate::rdf::emit_class(&mut sink, &vocab, c)?;
+        }
+        for r in &relations {
+            crate::rdf::emit_relation(&mut sink, &vocab, r)?;
+        }
+        sink.finish()?;
+        Ok(buf.take())
+    }
+
+    /// **单位要跟着走一趟**：导出端写 `utopia:unit`，导入端从前不读——
+    /// 导出的本体带着单位，重新导入就没了
+    #[tokio::test]
+    async fn a_unit_survives_the_round_trip() -> anyhow::Result<()> {
+        let Some(f) = fixture().await? else {
+            return Ok(());
+        };
+        let run = async {
+            apply(&f.state, f.kb, f.user, None, "unit.ttl", TTL).await?;
+            let attr = property(&f.pool, f.kb, "concept_revenue").await?;
+            assert_eq!(
+                attr.unit.as_deref(),
+                Some("USD millions"),
+                "导入时要读出文件里写的单位"
+            );
+
+            // 导出去，再导入一个空库
+            let exported = export_ontology(&f.pool, f.kb).await?;
+            assert!(
+                String::from_utf8_lossy(&exported).contains("utopia:unit"),
+                "导出的文件要带着单位：\n{}",
+                String::from_utf8_lossy(&exported)
+            );
+            apply(&f.state, f.target, f.user, None, "roundtrip.ttl", &exported).await?;
+            let attr = property(&f.pool, f.target, "concept_revenue").await?;
+            assert_eq!(attr.unit.as_deref(), Some("USD millions"), "单位要原样回来");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(f.org)
+            .execute(&f.pool)
+            .await?;
+        run
+    }
+
+    /// **重导入要刷新本体声明的东西**：值类型、单位与公理。
+    ///
+    /// 从前重导入只更新标签与描述，值类型、单位与公理停在旧值上——而预览说的是
+    /// 「会更新 N」。文件里改了声明，库里那条却还是旧的
+    #[tokio::test]
+    async fn a_reimport_refreshes_what_the_file_declares() -> anyhow::Result<()> {
+        let Some(f) = fixture().await? else {
+            return Ok(());
+        };
+        let run = async {
+            apply(&f.state, f.kb, f.user, None, "first.ttl", TTL).await?;
+            let attr = property(&f.pool, f.kb, "concept_revenue").await?;
+            assert_eq!(attr.datatype.as_deref(), Some("number"));
+            assert_eq!(attr.unit.as_deref(), Some("USD millions"));
+            assert!(attr.functional, "文件说了单值，库里那条就是单值");
+
+            // 同一个文件改了声明：值类型、单位、单值都变了
+            apply(&f.state, f.kb, f.user, None, "second.ttl", TTL_CHANGED).await?;
+
+            let attr = property(&f.pool, f.kb, "concept_revenue").await?;
+            assert_eq!(attr.datatype.as_deref(), Some("text"), "值类型要跟着文件走");
+            assert_eq!(
+                attr.unit.as_deref(),
+                Some("USD thousands"),
+                "单位要跟着文件走"
+            );
+            assert!(!attr.functional, "文件不再说单值，库里那条也不该是单值");
+            let rel = property(&f.pool, f.kb, "manager").await?;
+            assert!(rel.functional, "关系新加的单值声明要落下去");
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(f.org)
+            .execute(&f.pool)
+            .await?;
+        run
+    }
 }

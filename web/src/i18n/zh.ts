@@ -1623,6 +1623,7 @@ export const zh: Strings = {
     statSubPropertyLinked: "连上的父属性",
     statAttributesSeen: "文件里的属性",
     statAttributesCreated: "新建的属性",
+    statAttributesUpdated: "更新的属性",
     statAttributesSkipped: "跳过的属性",
     skipReason: {
       key_taken: "键已被占用",
