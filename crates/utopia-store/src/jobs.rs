@@ -462,6 +462,25 @@ pub async fn status_in_kb(pool: &PgPool, kb_id: Uuid, id: i64) -> AppResult<Opti
         .await?)
 }
 
+/// 一个库此刻还在跑或排着的任务（任务18：本体页的「后台在跑什么」提示）。
+/// 与 [`status_in_kb`] 同一套库内边界：payload 里的 kb_id 对不上库的算不进来。
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct ActiveJob {
+    pub kind: String,
+    pub status: String,
+    pub locked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn active_in_kb(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<ActiveJob>> {
+    let sql = format!(
+        "SELECT j.kind, j.status, j.locked_at
+           FROM jobs j
+          WHERE j.status IN ('queued', 'running') AND {}",
+        KB_SCOPE.replace("$KB", "$1")
+    );
+    Ok(sqlx::query_as(&sql).bind(kb_id).fetch_all(pool).await?)
+}
+
 /// 认领一个到期任务；没有则返回 None。
 ///
 /// 不调对话模型的任务排在前面（`job_priority`，迁移 0116，#1300）：同步、文档入库这些几秒

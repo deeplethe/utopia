@@ -51,6 +51,31 @@ pub async fn failed_in_kb(
     Ok(Json(json!({ "failed": failed })))
 }
 
+/// 这个库此刻还在跑或排着的任务，外加两侧对齐的进度（任务18：本体页「后台在跑什么」提示）。
+/// 只有 kind 与状态，不带 last_error——那是失败任务的事，这里只回答「还有没有活没干完」。
+pub async fn active_in_kb(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(kb_id): Path<Uuid>,
+) -> ApiResult<Json<serde_json::Value>> {
+    require_kb(&state, &user, kb_id, Role::Viewer).await?;
+    let active = utopia_store::jobs::active_in_kb(&state.pool, kb_id).await?;
+    let kind_words = utopia_store::type_bindings::counts_by_status(&state.pool, kb_id).await?;
+    let phrases = utopia_store::phrase_bindings::counts_by_status(&state.pool, kb_id).await?;
+    let counts = |rows: Vec<(String, i64)>| -> serde_json::Map<String, serde_json::Value> {
+        rows.into_iter()
+            .map(|(status, n)| (status, json!(n)))
+            .collect()
+    };
+    Ok(Json(json!({
+        "active": active,
+        "bindings": {
+            "kind_words": counts(kind_words),
+            "phrases": counts(phrases),
+        },
+    })))
+}
+
 /// 一个任务跑完了没（0051）。人定一条短语签名时拿到的是 job id 而不是结果，
 /// 结果要么从 `review` / `graph` 事件里等到，要么来这里问。Viewer 就能问：
 /// 任务属于这个库才答，否则 404，与库里看不见的东西一个口径

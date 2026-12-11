@@ -1675,6 +1675,7 @@ export const en = {
     editProperty: "Edit relation",
     editAttribute: "Edit attribute",
     attributeHost: "Belongs to class",
+    attributeHostHint: "An attribute needs at least one class; select several to move it.",
     connectTitle: "Connect a relationship",
     connectOpen: "Connect an existing relationship…",
     noDescription: "No description yet.",
@@ -1905,6 +1906,18 @@ export const en = {
     agentQueued: "The agent is looking — proposals appear here when it is done.",
     agentWaiting: "Agent working…",
     agentChip: "agent",
+    /* ---- Task 18: background status & duplicate warnings ---- */
+    alignRunning: (kindWords: number, phrases: number) =>
+      `Alignment is still running in the background (${kindWords} kind words bound, ${phrases} phrases bound). Proposals asked now may lack attribute domains or relations entirely; wait for it to finish for complete proposals.`,
+    alignRunningWithAgent:
+      "Alignment is still running; the proposal you just asked for may lack domains or shapes. Ask again after alignment finishes to fill the gaps.",
+    alignDone: "Background alignment is done — a good moment to ask the agent.",
+    dupBadge: (n: number) => `duplicate ×${n}`,
+    dupKeysTitle: (keys: string[]) => `Existing entries: ${keys.join(", ")}`,
+    dupConfirm: (n: number, keys: string) =>
+      `The ontology already has ${n} entries with this name (${keys}). They will not be merged automatically; if it is the same concept, use “map over” instead.`,
+    dupKeepNew: "Create anyway",
+    dupViewExisting: "View existing",
     servesQuestions: (n: number) =>
       n === 1 ? "serves 1 question" : `serves ${n} questions`,
     bindsShapes: (n: number) =>
@@ -1913,6 +1926,7 @@ export const en = {
       n === 1 ? "1 kind word" : `${n} kind words`,
     closestExisting: (key: string, label: string) => `closest: ${key} ${label}`,
     rejectProposal: "Reject",
+    editProposal: "Edit",
     rejectReasonPrompt:
       "Why not? (optional — the agent reads it before proposing again)",
     rejectedProposal: "Rejected",
