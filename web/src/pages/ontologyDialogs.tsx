@@ -681,7 +681,11 @@ export function AttributeDialog({
       closeLabel={S.ui.close}
       saveLabel={S.ontology.save}
       cancelLabel={S.ontology.cancel}
-      canSave={!!label.trim() && (!!existing || (!!key.trim() && !!host))}
+      // 编辑模式下属性至少留一个挂靠类（后端 attr_needs_class）；新建模式用 host 单选
+      canSave={
+        !!label.trim() &&
+        (existing ? domains.length > 0 : !!key.trim() && !!host)
+      }
       busy={save.isPending}
       onSave={() => save.mutate()}
       onCancel={onClose}
