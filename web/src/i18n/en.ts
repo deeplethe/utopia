@@ -1783,12 +1783,10 @@ export const en = {
     importRelations: "Relations",
     importAttributes: "Attributes",
     /* 属性还落不了库：它们要 domain，而 domain 要等类先建好并解析 IRI */
-    importAttributesLater:
-      "Parsed, but not created yet — attributes need a class to hang from, which lands in the next step.",
     /* 预览必须警告的第一件事：functional 会让时序引擎自动关掉旧事实。
        part_of 那次一个错误的唯一性声明造了 59 条假冲突 */
     warnFunctional: (n: number) =>
-      `${n} ${n === 1 ? "relation declares" : "relations declare"} itself functional`,
+      `${n} ${n === 1 ? "relation or attribute declares itself" : "relations and attributes declare themselves"} functional`,
     warnFunctionalBody:
       "A functional relation may hold one value at a time, so a new fact automatically closes the previous one. When the vocabulary claims uniqueness your data does not keep, that shows up as a queue of conflicts. Review these after importing.",
     /* 第二件事：description 逐字进抽取提示词，没有它的类抽得明显差 */
