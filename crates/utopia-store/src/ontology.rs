@@ -1137,6 +1137,7 @@ pub async fn create_relation_with_iri(
 /// **domain/range 整体重写**——它们是上游声明的结构，不是人调过的措辞。
 /// **`temporal` 只在本体说了才写**（`Some`）：没写 `utopia:temporal` 的本体不动它，
 /// 人在页面上改过的就留着；写了的照本体，与 domain/range 同一个道理。
+/// **公理与单位照词表写**——它们是上游声明的结构，与 domain/range 同一个道理。
 /// 真改了就推 `updated_at`，与页面上改一样：0053 的短语绑定依据读它，
 /// state 与非 state 决定短语怎么绑，旧值下做的决定要能被重审。
 #[allow(clippy::too_many_arguments)]
@@ -1149,6 +1150,8 @@ pub async fn update_relation_from_import(
     domains: &[Uuid],
     ranges: &[Uuid],
     temporal: Option<&str>,
+    unit: Option<&str>,
+    axioms: Axioms,
 ) -> AppResult<bool> {
     if let Some(t) = temporal {
         validate_temporal(t)?;
@@ -1158,6 +1161,13 @@ pub async fn update_relation_from_import(
             SET label = $3,
                 description = CASE WHEN $4 = '' THEN description ELSE $4 END,
                 temporal = COALESCE($5::text, temporal),
+                functional = $6,
+                inverse_functional = $7,
+                is_transitive = $8,
+                is_symmetric = $9,
+                is_asymmetric = $10,
+                is_irreflexive = $11,
+                unit = COALESCE($12::text, unit),
                 updated_at = CASE WHEN $5::text <> temporal THEN now() ELSE updated_at END
           WHERE kb_id = $1 AND iri = $2
           RETURNING id",
@@ -1167,6 +1177,13 @@ pub async fn update_relation_from_import(
     .bind(label)
     .bind(description)
     .bind(temporal)
+    .bind(axioms.functional)
+    .bind(axioms.inverse_functional)
+    .bind(axioms.transitive)
+    .bind(axioms.symmetric)
+    .bind(axioms.asymmetric)
+    .bind(axioms.irreflexive)
+    .bind(unit)
     .fetch_optional(pool)
     .await?;
     let Some((id,)) = row else {
@@ -1174,6 +1191,59 @@ pub async fn update_relation_from_import(
     };
     set_domains_ranges(&mut *pool.acquire().await?, id, domains, ranges).await?;
     Ok(true)
+}
+
+/// 重导入时更新一个已按 IRI 认下的**数据属性**。
+///
+/// 与 [`update_relation_from_import`] 同一个道理：**key 不动**（它可能已被事实引用），
+/// **空描述不覆盖**（人写过的比上游的准）。
+///
+/// **值类型、单位与公理照本体写**——它们是上游声明的结构，与 domain 同一个道理。
+/// 少了这一步，重导入一份改过值类型或单值声明的词表，属性却停在旧值上：
+/// 文件里说了单值、说了收什么类型的值，库里那条都还是旧的——而预览页说的是
+/// 「会更新」，实际什么也没更新。
+///
+/// **domain 不在这里重写**：属性挂在哪些类上由 `link_domains_ranges_bulk` 管，
+/// 那条路对已建好的属性是**只加不删**，跟新属性一个规矩。
+#[allow(clippy::too_many_arguments)]
+pub async fn update_attribute_from_import(
+    pool: &PgPool,
+    kb_id: Uuid,
+    iri: &str,
+    label: &str,
+    description: &str,
+    datatype: &str,
+    unit: Option<&str>,
+    axioms: Axioms,
+) -> AppResult<bool> {
+    if !matches!(datatype, "text" | "number" | "date" | "bool") {
+        return Err(AppError::Validation(
+            "datatype must be text / number / date / bool".into(),
+        ));
+    }
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "UPDATE relation_types
+            SET label = $3,
+                description = CASE WHEN $4 = '' THEN description ELSE $4 END,
+                datatype = $5,
+                functional = $6,
+                inverse_functional = $7,
+                unit = COALESCE($8::text, unit),
+                updated_at = now()
+          WHERE kb_id = $1 AND iri = $2 AND kind = 'attribute'
+          RETURNING id",
+    )
+    .bind(kb_id)
+    .bind(iri)
+    .bind(label)
+    .bind(description)
+    .bind(datatype)
+    .bind(axioms.functional)
+    .bind(axioms.inverse_functional)
+    .bind(unit)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
 }
 
 /// 重导入时只写文件说了的 display（0077 决定 4）；没说的不在这一批里，所以不动。
@@ -1699,6 +1769,24 @@ pub async fn create_entity_types_bulk(
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())
 }
 
+/// 一组 OWL 属性公理。
+///
+/// **导入时照词表写下去**：它们是一致性检查的判定依据（0002 R0），也是时态引擎
+/// 自动闭合事实的依据。猜错的方向不同，后果也不同——标错成真会成批造假冲突
+/// （`part_of` 那次 59 条），标错成假则该检出的时态冲突一条都检不到。
+///
+/// 新建与重导入两条路写的是**同一份声明**：两条路各写一次就迟早分叉，而分叉的
+/// 后果是「文件里说了单值，库里那条不是」。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Axioms {
+    pub functional: bool,
+    pub inverse_functional: bool,
+    pub transitive: bool,
+    pub symmetric: bool,
+    pub asymmetric: bool,
+    pub irreflexive: bool,
+}
+
 /// 批量建关系/属性时的一行。
 ///
 /// **`functional` / `inverse_functional` 必须照词汇表写下去，不能默认 false。**
@@ -1727,6 +1815,8 @@ pub struct BulkRelation {
     pub temporal: String,
     /// 属性的显示方式（0077）：`{}` = 没有
     pub display: serde_json::Value,
+    /// 单位（导出端写 `utopia:unit`）：`None` = 文件没说
+    pub unit: Option<String>,
 }
 
 /// 一次插完一批关系或属性，返回 key → id。语义同 [`create_entity_types_bulk`]。
@@ -1763,17 +1853,18 @@ pub async fn create_relation_types_bulk(
     let irrefs: Vec<bool> = rows.iter().map(|r| r.irreflexive).collect();
     let temporals: Vec<&str> = rows.iter().map(|r| r.temporal.as_str()).collect();
     let displays: Vec<&serde_json::Value> = rows.iter().map(|r| &r.display).collect();
+    let units: Vec<Option<&str>> = rows.iter().map(|r| r.unit.as_deref()).collect();
     let out: Vec<(Uuid, String)> = sqlx::query_as(
         "INSERT INTO relation_types
              (id, kb_id, key, label, temporal, functional, inverse_functional,
               description, kind, datatype, iri,
-              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display)
+              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display, unit)
          SELECT gen_random_uuid(), $1, k, l, tm, fu, iv, d, kind, dt, i,
-                tr, sy, asym, irr, disp
+                tr, sy, asym, irr, disp, u
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                      $8::bool[], $9::bool[], $10::bool[], $11::bool[], $12::bool[], $13::bool[],
-                     $14::text[], $15::jsonb[])
-              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, disp)
+                     $14::text[], $15::jsonb[], $16::text[])
+              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, disp, u)
          ON CONFLICT (kb_id, key) DO NOTHING
          RETURNING id, key",
     )
@@ -1792,6 +1883,7 @@ pub async fn create_relation_types_bulk(
     .bind(&irrefs)
     .bind(&temporals)
     .bind(&displays)
+    .bind(&units)
     .fetch_all(pool)
     .await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())
