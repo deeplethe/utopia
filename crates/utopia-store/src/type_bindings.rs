@@ -139,6 +139,16 @@ pub async fn bindings<'e>(
     .await?)
 }
 
+/// 每个状态的条数（任务18：本体页后台进度提示）。
+pub async fn counts_by_status(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT status, count(*) FROM type_bindings WHERE kb_id = $1 GROUP BY status",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// 一个库此刻的类：每个类的 `updated_at` 与直接父类。判定的指纹从它算——开跑时在调模型
 /// 之前的快照事务里读一份，写判定时在写的事务里再读一份，两份算出来不一样就是答题
 /// 期间候选类变了

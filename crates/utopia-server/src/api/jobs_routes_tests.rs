@@ -90,6 +90,106 @@ async fn requeue_api_combines_policies_and_preserves_scope_filters() -> anyhow::
     Ok(())
 }
 
+/// `jobs/active` 只报属于这个库的任务（任务18）：别的库排着的同种任务不该漏进来。
+/// 与 requeue 测试同一套「共享测试库也经得起跑」的写法——最后清掉自己建的行。
+#[tokio::test]
+async fn active_jobs_lists_only_this_kb_and_its_binding_counts() -> anyhow::Result<()> {
+    let Some(url) = utopia_store::test_db::url() else {
+        return Ok(());
+    };
+    let pool = PgPool::connect(&url).await?;
+    let (org, kb, _source, ws) = seed_source(&pool).await?;
+    let other_kb = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO knowledge_bases(id,workspace_id,name) VALUES($1,$2,'other-active-kb')",
+    )
+    .bind(other_kb)
+    .bind(ws)
+    .execute(&pool)
+    .await?;
+    let mine =
+        utopia_store::jobs::enqueue(&pool, "align_phrases", serde_json::json!({"kb_id": kb}))
+            .await?;
+    let theirs = utopia_store::jobs::enqueue(
+        &pool,
+        "align_phrases",
+        serde_json::json!({"kb_id": other_kb}),
+    )
+    .await?;
+    // 两侧绑定各来几条，验证 counts 也按库隔离：别的库的 bound 不该算进这个库的进度。
+    // 表约束：id 无默认值（生产路径生成），且 bound 必须有 type_id（shape 检查）——
+    // 照生产的样子先建两个类，再把 bound 绑上去
+    let class_a = Uuid::now_v7();
+    let class_c = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO entity_types (id, kb_id, key, label)
+         VALUES ($1, $2, 'class-a', 'class-a'), ($3, $4, 'class-c', 'class-c')",
+    )
+    .bind(class_a)
+    .bind(kb)
+    .bind(class_c)
+    .bind(other_kb)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO type_bindings (id, kb_id, kind_word, words, type_id, status, decided_at)
+         VALUES ($2, $1, 'word-a', '{}', $3, 'bound', now()),
+                ($4, $1, 'word-b', '{}', NULL, 'none', now())",
+    )
+    .bind(kb)
+    .bind(Uuid::now_v7())
+    .bind(class_a)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO type_bindings (id, kb_id, kind_word, words, type_id, status, decided_at)
+         VALUES ($2, $1, 'word-c', '{}', $3, 'bound', now())",
+    )
+    .bind(other_kb)
+    .bind(Uuid::now_v7())
+    .bind(class_c)
+    .execute(&pool)
+    .await?;
+    let active = utopia_store::jobs::active_in_kb(&pool, kb).await?;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].kind, "align_phrases");
+    let counts = utopia_store::type_bindings::counts_by_status(&pool, kb).await?;
+    let bound = counts
+        .iter()
+        .find(|(s, _)| s == "bound")
+        .map(|(_, n)| *n)
+        .unwrap_or(0);
+    let none = counts
+        .iter()
+        .find(|(s, _)| s == "none")
+        .map(|(_, n)| *n)
+        .unwrap_or(0);
+    assert_eq!(bound, 1, "只数本库的 bound，别的库的 word-c 不算进来");
+    assert_eq!(none, 1);
+    sqlx::query("DELETE FROM type_bindings WHERE kb_id = ANY($1)")
+        .bind([kb, other_kb].as_slice())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM entity_types WHERE id = ANY($1)")
+        .bind([class_a, class_c].as_slice())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM jobs WHERE id=ANY($1)")
+        .bind([mine, theirs].as_slice())
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1")
+        .bind(other_kb)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM organizations WHERE id=$1")
+        .bind(org)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
 async fn seed_source(pool: &PgPool) -> anyhow::Result<(Uuid, Uuid, Uuid, Uuid)> {
     let org_id = Uuid::now_v7();
     let workspace_id = Uuid::now_v7();

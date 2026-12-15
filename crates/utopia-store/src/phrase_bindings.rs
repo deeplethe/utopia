@@ -224,6 +224,16 @@ pub async fn bindings(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<Binding>> {
     .await?)
 }
 
+/// 每个状态的条数（任务18：本体页后台进度提示）。
+pub async fn counts_by_status(pool: &PgPool, kb_id: Uuid) -> AppResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT status, count(*) FROM phrase_bindings WHERE kb_id = $1 GROUP BY status",
+    )
+    .bind(kb_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// 一条判定看到的输入的指纹（0053）：两端类的祖先闭包（含自己）、宾语是不是字面值、
 /// 按继承命中的候选属性与各自的 `updated_at`。worker 每轮对活着的签名重算，与存下的
 /// 不一致就是过期——比的是**现在的输入**，不是时刻，于是父边的增删、模型请求途中的

@@ -183,6 +183,7 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
         .route("/kbs/{id}/export", get(export_routes::export))
         // 失败任务回队列（#216）：库内给 Editor，全局给管理员
         .route("/kbs/{id}/jobs/failed", get(jobs_routes::failed_in_kb))
+        .route("/kbs/{id}/jobs/active", get(jobs_routes::active_in_kb))
         .route("/kbs/{id}/jobs/requeue", post(jobs_routes::requeue_in_kb))
         .route("/jobs/requeue", post(jobs_routes::requeue_all))
         // 一个任务的状态（0051）：人定完短语签名拿到 job id 后来这里问跑完没
