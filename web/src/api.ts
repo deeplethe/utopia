@@ -1521,6 +1521,10 @@ export interface PlannedItem {
   disposition: "create" | "update" | "key_taken" | "aligned" | "superseded";
   functional?: boolean;
   conflict_with?: string | null;
+  /** 属性这一条的去向：**会建成什么**，或者**为什么不建**。
+   *  服务端的 `AttrNote` 序列化成 `{outcome, detail?}`——`detail` 只在 outcome
+   *  带得上一个原 IRI 时才有（降级的值域、用不了的值域） */
+  attr?: { outcome: string; detail?: string } | null;
 }
 
 /** 预览与落库返回同一个计划：点确认之后发生的事就是刚看过的事 */
