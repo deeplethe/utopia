@@ -23,7 +23,7 @@ import { useKb, useKbId } from "../kb";
 import { toast } from "../toast";
 import { copyAndSay } from "../clipboard";
 import { pushEndpoint } from "../pushEndpoint";
-import { githubRepoConfig, globList } from "./githubRepoConfig";
+import { githubHost, githubRepoConfig, globList } from "./githubRepoConfig";
 import {
   Button,
   Checkbox,
@@ -1346,6 +1346,7 @@ function SourceModal({
   const [endpoint, setEndpoint] = useState("");
   const [authHeader, setAuthHeader] = useState("");
   const [repo, setRepo] = useState("");
+  const [host, setHost] = useState("");
   const [jiraUrl, setJiraUrl] = useState("");
   const [jiraProject, setJiraProject] = useState("");
   const [s3Bucket, setS3Bucket] = useState("");
@@ -1410,6 +1411,7 @@ function SourceModal({
               : kind === "github_issues" || kind === "github_repo"
                 ? {
                     repo: repo.trim(),
+                    ...githubHost(host),
                     ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
                     ...(kind === "github_issues"
                       ? includePrs ? { include_pull_requests: true } : {}
@@ -1854,6 +1856,15 @@ function SourceModal({
                   onChange={(e) => setRepo(e.target.value)}
                 />,
               )}
+              {(kind === "github_issues" || kind === "github_repo") &&
+                field(
+                  S.library.githubHostField,
+                  <Input className="w-full font-mono"
+                    placeholder="github.com"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                  />,
+                )}
               {field(
                 kind === "gitlab_issues"
                   ? S.library.gitlabIssuesTokenField
@@ -1934,6 +1945,7 @@ function SourceEditModal({
   const [authHeader, setAuthHeader] = useState("");
   // GitLab 的项目路径存在 `project`（与 Jira 的项目 key 同名不同义），表单里同用这一格
   const [repo, setRepo] = useState((kind.startsWith("gitlab_") ? cfg.project : cfg.repo) ?? "");
+  const [host, setHost] = useState(cfg.host ?? "");
   const [includePrs, setIncludePrs] = useState(
     Boolean(kind === "gitlab_issues" ? cfg.include_merge_requests : cfg.include_pull_requests),
   );
@@ -1957,12 +1969,14 @@ function SourceEditModal({
     // 换仓库或改收不收 PR，两者都会换掉这个来源里文档的集合
     (kind === "github_issues" &&
       (repo.trim() !== (cfg.repo ?? "") ||
+        host.trim() !== (cfg.host ?? "") ||
         includePrs !== Boolean(cfg.include_pull_requests))) ||
     (kind === "gitlab_issues" &&
       (repo.trim() !== (cfg.project ?? "") ||
         includePrs !== Boolean(cfg.include_merge_requests))) ||
     ((kind === "github_repo" || kind === "gitlab_repo") &&
       (repo.trim() !== ((kind === "gitlab_repo" ? cfg.project : cfg.repo) ?? "") ||
+        (kind === "github_repo" && host.trim() !== (cfg.host ?? "")) ||
         String(globList(includeGlobs) ?? "") !== String(cfg.include ?? "") ||
         String(globList(excludeGlobs) ?? "") !== String(cfg.exclude ?? "")));
 
@@ -1982,6 +1996,7 @@ function SourceEditModal({
               : kind === "github_issues"
                 ? {
                     repo: repo.trim(),
+                    ...githubHost(host),
                     // 留空 = 后端保留库里原值（凭据只进不出）
                     ...(authHeader.trim() ? { auth_header: authHeader.trim() } : {}),
                     include_pull_requests: includePrs,
@@ -1996,7 +2011,7 @@ function SourceEditModal({
                 : kind === "github_repo" || kind === "gitlab_repo"
                   ? githubRepoConfig(
                       cfg,
-                      { repo, authHeader, include: includeGlobs, exclude: excludeGlobs },
+                      { repo, host, authHeader, include: includeGlobs, exclude: excludeGlobs },
                       kind === "gitlab_repo" ? "project" : "repo",
                     )
                   : undefined;
@@ -2130,6 +2145,15 @@ function SourceEditModal({
                   onChange={(e) => setRepo(e.target.value)}
                 />,
               )}
+              {(kind === "github_issues" || kind === "github_repo") &&
+                field(
+                  S.library.githubHostField,
+                  <Input className="w-full font-mono"
+                    placeholder="github.com"
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                  />,
+                )}
               {field(
                 kind === "gitlab_issues"
                   ? S.library.gitlabIssuesTokenField

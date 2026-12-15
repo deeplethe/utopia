@@ -918,17 +918,23 @@ async fn sync_github_issues(
     source: &Source,
     since: Option<DateTime<Utc>>,
 ) -> anyhow::Result<SyncStats> {
-    // api.github.com 是固定的公网主机，所以按内容级的严格度收（`Reach::Content`）
-    let http = crate::http_fetch::client_for(
-        &reqwest::Url::parse("https://api.github.com/")?,
-        crate::http_fetch::Reach::Content,
-        crate::http_fetch::Limits::default(),
-    )
-    .await?;
-    sync_github_issues_with_client(state, source, since, &http, "https://api.github.com").await
+    let api = crate::github_issues::github_api(source.config["host"].as_str())?;
+    let http = github_client(&api).await?;
+    sync_github_issues_with_client(state, source, since, &http, &api.base).await
 }
 
-// HTTP 接缝让回归测试走同一条同步与落库路径，生产仍固定访问 GitHub 公网 API。
+/// The client is built for the host's own reach: public GitHub gets content-level
+/// strictness, an enterprise host whatever `github_api` decided.
+async fn github_client(api: &crate::github_issues::GithubApi) -> anyhow::Result<reqwest::Client> {
+    Ok(crate::http_fetch::client_for(
+        &reqwest::Url::parse(&api.base)?,
+        api.reach,
+        crate::http_fetch::Limits::default(),
+    )
+    .await?)
+}
+
+// The HTTP seam lets regression tests run the same sync and storage path; production passes the base from `github_api`.
 async fn sync_github_issues_with_client(
     state: &AppState,
     source: &Source,
@@ -956,6 +962,7 @@ async fn sync_github_issues_with_client(
         .as_bool()
         .unwrap_or(false);
 
+    let key_prefix = crate::github_issues::github_api(source.config["host"].as_str())?.key_prefix;
     let base = format!("{api_base}/repos/{repo}");
 
     let window = crate::github_issues::fetch_window(
@@ -996,7 +1003,7 @@ async fn sync_github_issues_with_client(
         let es: Vec<&crate::github_issues::Event> = events.iter().collect();
         let body = crate::github_issues::render(issue, &cs, &es);
         // 逻辑身份带上仓库：同一个知识库里接两个仓库时，#18 不会互相覆盖
-        let key = format!("github:{repo}#{}", issue.number);
+        let key = format!("github:{key_prefix}{repo}#{}", issue.number);
         let filename = format!("{}-{}.md", issue.number, slugify(&issue.title));
         let action = ingest_item(
             state,
@@ -1017,18 +1024,12 @@ async fn sync_github_issues_with_client(
 /// GitHub 仓库文件：一次递归取默认分支的整棵树，一条路径一篇文档。
 /// 树里的 blob SHA 就判得出「没变」，变了的才逐条取提交日期与原文。
 async fn sync_github_repo(state: &AppState, source: &Source) -> anyhow::Result<SyncStats> {
-    // 与 github_issues 同一个口径：固定的公网主机按内容级严格度收
-    let url = reqwest::Url::parse("https://api.github.com/")?;
-    let http = crate::http_fetch::client_for(
-        &url,
-        crate::http_fetch::Reach::Content,
-        crate::http_fetch::Limits::default(),
-    )
-    .await?;
-    sync_github_repo_with_client(state, source, &http, "https://api.github.com").await
+    let api = crate::github_issues::github_api(source.config["host"].as_str())?;
+    let http = github_client(&api).await?;
+    sync_github_repo_with_client(state, source, &http, &api.base).await
 }
 
-// HTTP 接缝让回归测试走同一条同步与落库路径，生产仍固定访问 GitHub 公网 API。
+// The HTTP seam lets regression tests run the same sync and storage path; production passes the base from `github_api`.
 async fn sync_github_repo_with_client(
     state: &AppState,
     source: &Source,
@@ -1049,6 +1050,7 @@ async fn sync_github_repo_with_client(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let filter = gr::FileFilter::from_config(&source.config)?;
+    let key_prefix = crate::github_issues::github_api(source.config["host"].as_str())?.key_prefix;
     let base = format!("{api_base}/repos/{repo}");
     let tree_url = reqwest::Url::parse(&format!("{base}/git/trees/HEAD?recursive=1"))?;
     let tree: gr::TreeResponse = get_checked(http, tree_url, auth, None)
@@ -1058,7 +1060,7 @@ async fn sync_github_repo_with_client(
     let (truncated, chosen) = (tree.truncated, gr::choose(tree.tree, &filter));
     let keys: Vec<String> = chosen
         .iter()
-        .map(|e| format!("github:{repo}:{}", e.path))
+        .map(|e| format!("github:{key_prefix}{repo}:{}", e.path))
         .collect();
     let mut stats = SyncStats::default();
     for (entry, key) in chosen.iter().zip(&keys) {
@@ -2019,6 +2021,9 @@ mod source_filename_tests;
 #[path = "github_sync_tests.rs"]
 mod github_sync_tests;
 
+#[cfg(test)]
+#[path = "github_host_tests.rs"]
+mod github_host_tests;
 #[cfg(test)]
 #[path = "github_repo_sync_tests.rs"]
 mod github_repo_sync_tests;

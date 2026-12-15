@@ -42,6 +42,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::http_fetch::Reach;
 use crate::ticket::stamp;
 
 /// 列表预算可在完整时间组边界延长；单张工单的详情不受此预算限制。
@@ -429,12 +430,158 @@ pub async fn fetch_all<T: for<'de> Deserialize<'de>>(
     Ok(out)
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct GithubApi {
+    pub base: String,
+    pub reach: Reach,
+    pub key_prefix: String,
+}
+
+pub(crate) fn github_api(host: Option<&str>) -> anyhow::Result<GithubApi> {
+    let raw = host.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return Ok(public_github());
+    }
+    anyhow::ensure!(
+        !raw.starts_with("http://"),
+        "github host {raw:?} must use https"
+    );
+    let rest = raw.strip_prefix("https://").unwrap_or(raw);
+    anyhow::ensure!(
+        !rest.starts_with(':'),
+        "github host {raw:?} has no host name"
+    );
+    let url = reqwest::Url::parse(&format!("https://{rest}"))
+        .map_err(|_| anyhow::anyhow!("github host {raw:?} is not a host name"))?;
+    anyhow::ensure!(
+        url.path() == "/",
+        "github host {raw:?} must be a host name without a path"
+    );
+    anyhow::ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "github host {raw:?} must not contain credentials"
+    );
+    anyhow::ensure!(
+        url.query().is_none() && url.fragment().is_none(),
+        "github host {raw:?} must not contain a query or fragment"
+    );
+    let name = url.host_str().unwrap_or_default();
+    let authority = match url.port() {
+        Some(port) => format!("{name}:{port}"),
+        None => name.to_string(),
+    };
+    if name == "github.com" {
+        return Ok(public_github());
+    }
+    anyhow::ensure!(
+        name != "ghe.com",
+        "github host {raw:?} needs a tenant, like acme.ghe.com"
+    );
+    if let Some(web) = name
+        .strip_prefix("api.")
+        .filter(|web| *web == "github.com" || web.ends_with(".ghe.com"))
+    {
+        anyhow::bail!("github host {raw:?} is the API host, give the web host ({web})");
+    }
+    let (reach, base) = if name.ends_with(".ghe.com") {
+        (Reach::Content, format!("https://api.{authority}"))
+    } else {
+        (Reach::Operator, format!("https://{authority}/api/v3"))
+    };
+    Ok(GithubApi {
+        base,
+        reach,
+        key_prefix: format!("{authority}/"),
+    })
+}
+
+fn public_github() -> GithubApi {
+    GithubApi {
+        base: "https://api.github.com".into(),
+        reach: Reach::Content,
+        key_prefix: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+
+    fn api(base: &str, reach: Reach, key_prefix: &str) -> GithubApi {
+        GithubApi {
+            base: base.into(),
+            reach,
+            key_prefix: key_prefix.into(),
+        }
+    }
+
+    #[test]
+    fn maps_github_com_spellings_to_public_api_with_unchanged_keys() {
+        let public = api("https://api.github.com", Reach::Content, "");
+        for host in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("github.com"),
+            Some("https://github.com/"),
+        ] {
+            assert_eq!(github_api(host).unwrap(), public, "host {host:?}");
+        }
+    }
+
+    #[test]
+    fn maps_ghe_com_tenant_to_its_api_host() {
+        let tenant = api("https://api.acme.ghe.com", Reach::Content, "acme.ghe.com/");
+        for host in ["acme.ghe.com", "https://acme.ghe.com/"] {
+            assert_eq!(github_api(Some(host)).unwrap(), tenant, "host {host:?}");
+        }
+    }
+
+    #[test]
+    fn maps_enterprise_server_to_api_v3_as_operator_host_keeping_port() {
+        assert_eq!(
+            github_api(Some("github.example.com")).unwrap(),
+            api(
+                "https://github.example.com/api/v3",
+                Reach::Operator,
+                "github.example.com/"
+            ),
+        );
+        assert_eq!(
+            github_api(Some("github.example.com:8443")).unwrap(),
+            api(
+                "https://github.example.com:8443/api/v3",
+                Reach::Operator,
+                "github.example.com:8443/",
+            ),
+        );
+    }
+
+    #[test]
+    fn refuses_hosts_that_are_not_a_plain_web_host() {
+        let refusals = [
+            ("http://github.example.com", "github host \"http://github.example.com\" must use https"),
+            ("github.example.com/foo", "github host \"github.example.com/foo\" must be a host name without a path"),
+            ("user@github.example.com", "github host \"user@github.example.com\" must not contain credentials"),
+            ("github.example.com?x=1", "github host \"github.example.com?x=1\" must not contain a query or fragment"),
+            ("github.example.com#x", "github host \"github.example.com#x\" must not contain a query or fragment"),
+            (":8443", "github host \":8443\" has no host name"),
+            ("ghe.com", "github host \"ghe.com\" needs a tenant, like acme.ghe.com"),
+            ("not a host", "github host \"not a host\" is not a host name"),
+            ("api.github.com", "github host \"api.github.com\" is the API host, give the web host (github.com)"),
+            (
+                "api.acme.ghe.com",
+                "github host \"api.acme.ghe.com\" is the API host, give the web host (acme.ghe.com)",
+            ),
+        ];
+        for (host, message) in refusals {
+            let err = github_api(Some(host)).expect_err(host);
+            assert_eq!(err.to_string(), message, "host {host:?}");
+        }
+    }
 
     fn listing_row(number: i64, updated: &str) -> Value {
         json!({

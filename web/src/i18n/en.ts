@@ -776,6 +776,7 @@ export const en = {
     rssHydrationCounts: (c: { pending: number; queued: number; retrying: number; complete: number; terminal: number }) =>
       `pending ${c.pending} · queued ${c.queued} · retrying ${c.retrying} · complete ${c.complete} · terminal ${c.terminal}`,
     repoField: "Repository (owner/name)",
+    githubHostField: "GitHub host (optional, for GitHub Enterprise like acme.ghe.com; changing it needs the token again)",
     gitlabProjectField: "Project (group/name, subgroups allowed)",
     jiraUrlField: "Jira site URL",
     jiraProjectField: "Project key",
