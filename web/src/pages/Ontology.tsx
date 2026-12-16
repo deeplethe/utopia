@@ -2815,6 +2815,7 @@ function ImportHistory({ kbId }: { kbId: string }) {
                     <Td className="text-small text-ink-2">
                       <Counts
                         created={s.attributes_created}
+                        updated={s.attributes_updated}
                         skipped={sumCounts(s.attributes_skipped)}
                       />
                     </Td>
@@ -2915,6 +2916,7 @@ function ImportDetail({ im }: { im: OntologyImportView }) {
           {stat(L.statSubPropertyLinked, s.sub_property_linked)}
           {stat(L.statAttributesSeen, s.attributes_seen)}
           {stat(L.statAttributesCreated, s.attributes_created)}
+          {stat(L.statAttributesUpdated, s.attributes_updated)}
           {/* 跳过的属性**按理由分**：数字只说"少了几个"，理由才说得出下一步
               该改本体的哪里（域没写、域不在这个库里、值域用不了…） */}
           {Object.entries(s.attributes_skipped ?? {}).map(([reason, n]) =>

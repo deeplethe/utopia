@@ -1835,6 +1835,7 @@ export const en = {
     statSubPropertyLinked: "Sub-properties linked",
     statAttributesSeen: "Attributes in the file",
     statAttributesCreated: "Attributes created",
+    statAttributesUpdated: "Attributes updated",
     statAttributesSkipped: "Attributes skipped",
     /* 跳过的理由。**每一条都要说得出下一步动哪里**，不然报了也白报 */
     skipReason: {

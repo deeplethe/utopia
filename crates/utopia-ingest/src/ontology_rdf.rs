@@ -69,6 +69,9 @@ pub struct OwlProperty {
     /// `utopia:display` / `utopia:tones` 合成的展示声明（0077）：`None` 是文件没说；
     /// `Some({})` 是 `none`（文件明说清掉）；否则 `{"display": ..}`，有 tones 时再带 `"tones": ..`
     pub display: Option<serde_json::Value>,
+    /// `utopia:unit` 说的单位（导出端写的那一条）：`None` 是文件没说。
+    /// 导出端早就写这一条，导入端从前不读——导出的本体带着单位，重新导入就没了
+    pub unit: Option<String>,
 }
 
 /// 一次解析的结果。`unprojected` 是**报告**不是错误——见模块文档。
@@ -359,6 +362,9 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
     let mut tones: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let utopia_display = format!("{UTOPIA_NS}display");
     let utopia_tones = format!("{UTOPIA_NS}tones");
+    // `utopia:unit` 说的单位（导出端写的那一条）
+    let mut units: BTreeMap<String, String> = BTreeMap::new();
+    let utopia_unit = format!("{UTOPIA_NS}unit");
     let known = |p: &str| {
         p == RDF_TYPE
             || p == format!("{RDFS}label")
@@ -480,6 +486,12 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
                 .entry(t.subject.clone())
                 .or_default()
                 .push(v.to_string());
+        } else if let Some(v) = literal.filter(|_| p == utopia_unit) {
+            // 单位是一条字面值：空的不算（写了空的等于没说）
+            let v = v.trim();
+            if !v.is_empty() {
+                units.entry(t.subject.clone()).or_insert(v.to_string());
+            }
         } else if !known(p) {
             // 报告而不是丢弃：预览页要能说清"这个文件里还有什么我们没消费"
             *proj.unprojected.entry(p.to_string()).or_insert(0) += 1;
@@ -631,6 +643,7 @@ pub fn project(bytes: &[u8], format: RdfFormat) -> anyhow::Result<OwlProjection>
             ranges_union: union_ranged.contains(iri),
             temporal: temporal.get(iri).cloned(),
             display,
+            unit: units.get(iri).cloned(),
             iri: iri.clone(),
         });
     }
@@ -1911,6 +1924,37 @@ ex:met a owl:ObjectProperty ; rdfs:label "met" ; utopia:temporal "sometimes" .
         // 三个值以外的不猜：留空并按谓词报告出来，只有 `met` 那一条，预览页能说清它没进来
         assert_eq!(by("met").temporal, None);
         assert_eq!(p.unprojected.get("urn:utopia:ns:temporal"), Some(&1));
+    }
+
+    /// `utopia:unit` 要被读出来。**导出端早就写这一条**，导入端从前不读——
+    /// 导出的本体带着单位，重新导入就没了
+    #[test]
+    fn a_property_annotated_with_utopia_unit_keeps_the_value_it_declared() {
+        let ttl = r#"
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix utopia: <urn:utopia:ns:> .
+@prefix ex: <http://example.org/> .
+
+ex:Revenue a owl:Class .
+ex:revenue a owl:DatatypeProperty ; rdfs:label "revenue" ; utopia:unit "USD millions" .
+ex:headcount a owl:DatatypeProperty ; rdfs:label "headcount" .
+ex:blank a owl:DatatypeProperty ; rdfs:label "blank" ; utopia:unit "   " .
+"#;
+        let p = project(ttl.as_bytes(), RdfFormat::Turtle).expect("解析");
+        let by = |k: &str| {
+            p.properties
+                .iter()
+                .find(|x| x.key == k)
+                .unwrap_or_else(|| panic!("没有 {k}"))
+        };
+        assert_eq!(by("revenue").unit.as_deref(), Some("USD millions"));
+        // 没写就是没写
+        assert_eq!(by("headcount").unit, None);
+        // 写了空的等于没说
+        assert_eq!(by("blank").unit, None);
+        // 读过了就不该再报「暂未投影」
+        assert!(!p.unprojected.contains_key("urn:utopia:ns:unit"));
     }
 
     /// `utopia:display` / `utopia:tones` 要被读出来（0077）。

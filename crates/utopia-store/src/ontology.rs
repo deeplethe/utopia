@@ -1137,8 +1137,17 @@ pub async fn create_relation_with_iri(
 /// **domain/range 整体重写**——它们是上游声明的结构，不是人调过的措辞。
 /// **`temporal` 只在本体说了才写**（`Some`）：没写 `utopia:temporal` 的本体不动它，
 /// 人在页面上改过的就留着；写了的照本体，与 domain/range 同一个道理。
-/// 真改了就推 `updated_at`，与页面上改一样：0053 的短语绑定依据读它，
-/// state 与非 state 决定短语怎么绑，旧值下做的决定要能被重审。
+///
+/// **公理也是同一条规矩**（`Axioms` 是三态的）：OWL 没有否定式，文件没声明
+/// `owl:FunctionalProperty` 不是说它「不是函数性」，只是没说。抹掉人在页面上
+/// 认下的那个值，是把沉默当成了否决——人认下它走的是「唯一性候选」，那不是
+/// 文件能推出来的。
+///
+/// **`updated_at` 只在真变了的时候动**：0053 的短语绑定依据读它，动一次就把那条
+/// 属性上的短语全送回复审；没变就不该动。
+///
+/// **判据变了要不要重检违规，由调用方决定**（`owl_import` 里做那一对）：逐行重检
+/// 意味着整次导入跑 N 次全图求解，那条路走不通，所以对账在导入这一层做一次。
 #[allow(clippy::too_many_arguments)]
 pub async fn update_relation_from_import(
     pool: &PgPool,
@@ -1149,16 +1158,43 @@ pub async fn update_relation_from_import(
     domains: &[Uuid],
     ranges: &[Uuid],
     temporal: Option<&str>,
+    unit: Option<&str>,
+    axioms: Axioms,
 ) -> AppResult<bool> {
     if let Some(t) = temporal {
         validate_temporal(t)?;
     }
+    let mut tx = pool.begin().await?;
+    let old: Option<ImportOld> = sqlx::query_as(
+        "SELECT label, description, temporal, unit, datatype,
+                functional, inverse_functional, is_transitive,
+                is_symmetric, is_asymmetric, is_irreflexive
+           FROM relation_types WHERE kb_id = $1 AND iri = $2",
+    )
+    .bind(kb_id)
+    .bind(iri)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(old) = old else {
+        return Ok(false);
+    };
+    // 改名也归一：新建那一路走的是 `lower_camel`（批量插入里做的），重导入不归一
+    // 就会把标签降级一次（`conceptRevenue` → `concept revenue`），每次重导入都动一次
+    let label = &lower_camel(label);
+    let changed = old.changed_by(label, description, temporal, unit, None, &axioms);
     let row: Option<(Uuid,)> = sqlx::query_as(
         "UPDATE relation_types
             SET label = $3,
                 description = CASE WHEN $4 = '' THEN description ELSE $4 END,
                 temporal = COALESCE($5::text, temporal),
-                updated_at = CASE WHEN $5::text <> temporal THEN now() ELSE updated_at END
+                functional = COALESCE($6::boolean, functional),
+                inverse_functional = COALESCE($7::boolean, inverse_functional),
+                is_transitive = COALESCE($8::boolean, is_transitive),
+                is_symmetric = COALESCE($9::boolean, is_symmetric),
+                is_asymmetric = COALESCE($10::boolean, is_asymmetric),
+                is_irreflexive = COALESCE($11::boolean, is_irreflexive),
+                unit = COALESCE($12::text, unit),
+                updated_at = CASE WHEN $13 THEN now() ELSE updated_at END
           WHERE kb_id = $1 AND iri = $2
           RETURNING id",
     )
@@ -1167,13 +1203,153 @@ pub async fn update_relation_from_import(
     .bind(label)
     .bind(description)
     .bind(temporal)
-    .fetch_optional(pool)
+    .bind(axioms.functional)
+    .bind(axioms.inverse_functional)
+    .bind(axioms.transitive)
+    .bind(axioms.symmetric)
+    .bind(axioms.asymmetric)
+    .bind(axioms.irreflexive)
+    .bind(unit)
+    .bind(changed)
+    .fetch_optional(&mut *tx)
     .await?;
     let Some((id,)) = row else {
         return Ok(false);
     };
-    set_domains_ranges(&mut *pool.acquire().await?, id, domains, ranges).await?;
+    set_domains_ranges(&mut tx, id, domains, ranges).await?;
+    tx.commit().await?;
     Ok(true)
+}
+
+/// 重导入时更新一个已按 IRI 认下的**数据属性**。
+///
+/// 与 [`update_relation_from_import`] 同一个道理：**key 不动**（它可能已被事实引用），
+/// **空描述不覆盖**（人写过的比上游的准）。
+///
+/// **公理三态**（文件没说的留在原样）、**`updated_at` 只在真变了的时候动**。
+///
+/// **值类型照文件写的落库**：`rdfs:range` 是一句肯定的话，文件说了就照说。
+/// 单位没说的留在原样。
+///
+/// **domain 不在这里重写**：已建好的属性，重导入**不会给它添新的域类**——
+/// 关联行由 `link_domains_ranges_bulk` 写，而它只对这次新建的属性整条写入
+/// （`attr_ids` 里只有新建的那些），对已存在的属性是**只加不删**。这在这次改动
+/// 之前就是这样，这里只是把它说清楚。
+#[allow(clippy::too_many_arguments)]
+pub async fn update_attribute_from_import(
+    pool: &PgPool,
+    kb_id: Uuid,
+    iri: &str,
+    label: &str,
+    description: &str,
+    datatype: &str,
+    unit: Option<&str>,
+    axioms: Axioms,
+) -> AppResult<bool> {
+    if !matches!(datatype, "text" | "number" | "date" | "bool") {
+        return Err(AppError::Validation(
+            "datatype must be text / number / date / bool".into(),
+        ));
+    }
+    let mut tx = pool.begin().await?;
+    let old: Option<ImportOld> = sqlx::query_as(
+        "SELECT label, description, temporal, unit, datatype,
+                functional, inverse_functional, is_transitive,
+                is_symmetric, is_asymmetric, is_irreflexive
+           FROM relation_types WHERE kb_id = $1 AND iri = $2 AND kind = 'attribute'",
+    )
+    .bind(kb_id)
+    .bind(iri)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(old) = old else {
+        return Ok(false);
+    };
+    // 改名也归一：与新建那一路、页面上改那一路同一个规矩
+    let label = &lower_camel(label);
+    let changed = old.changed_by(label, description, None, unit, Some(datatype), &axioms);
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "UPDATE relation_types
+            SET label = $3,
+                description = CASE WHEN $4 = '' THEN description ELSE $4 END,
+                datatype = $5,
+                functional = COALESCE($6::boolean, functional),
+                inverse_functional = COALESCE($7::boolean, inverse_functional),
+                unit = COALESCE($8::text, unit),
+                updated_at = CASE WHEN $9 THEN now() ELSE updated_at END
+          WHERE kb_id = $1 AND iri = $2 AND kind = 'attribute'
+          RETURNING id",
+    )
+    .bind(kb_id)
+    .bind(iri)
+    .bind(label)
+    .bind(description)
+    .bind(datatype)
+    .bind(axioms.functional)
+    .bind(axioms.inverse_functional)
+    .bind(unit)
+    .bind(changed)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if row.is_none() {
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// 导入要写的那一行现在的样子。**旧值要先读出来**：`updated_at` 动不动、
+/// 哪些列真的变了，都得先知道旧的是什么
+#[derive(sqlx::FromRow)]
+struct ImportOld {
+    label: String,
+    description: String,
+    temporal: String,
+    unit: Option<String>,
+    datatype: Option<String>,
+    functional: bool,
+    inverse_functional: bool,
+    is_transitive: bool,
+    is_symmetric: bool,
+    is_asymmetric: bool,
+    is_irreflexive: bool,
+}
+
+impl ImportOld {
+    /// 这次导入会改到它吗？**没说的那几位不算数**——公理三态（见 [`Axioms`]），
+    /// `temporal` 与 `unit` 也是同一回事：文件没说就不动，库里原样的留着。
+    ///
+    /// `updated_at` 推不推看这个：0053 的短语绑定依据读它，没变就不该把它推前，
+    /// 否则那条属性上的短语全被送回复审。
+    fn changed_by(
+        &self,
+        label: &str,
+        description: &str,
+        temporal: Option<&str>,
+        unit: Option<&str>,
+        datatype: Option<&str>,
+        axioms: &Axioms,
+    ) -> bool {
+        self.label != label
+            || (!description.is_empty() && self.description != description)
+            || temporal.is_some_and(|t| t != self.temporal)
+            || unit.is_some_and(|u| Some(u) != self.unit.as_deref())
+            || datatype.is_some_and(|d| Some(d) != self.datatype.as_deref())
+            || axioms.differs_from(&self.axioms())
+    }
+
+    fn axioms(&self) -> RelationAxioms {
+        RelationAxioms {
+            functional: self.functional,
+            inverse_functional: self.inverse_functional,
+            transitive: self.is_transitive,
+            symmetric: self.is_symmetric,
+            asymmetric: self.is_asymmetric,
+            irreflexive: self.is_irreflexive,
+            inverse_of: None,
+            sub_property_of: None,
+        }
+    }
 }
 
 /// 重导入时只写文件说了的 display（0077 决定 4）；没说的不在这一批里，所以不动。
@@ -1699,6 +1875,44 @@ pub async fn create_entity_types_bulk(
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())
 }
 
+/// 一组 OWL 属性公理。**每一项都是三态的**：`Some(true)` 是文件明确声明了，
+/// `None` 是文件没说。
+///
+/// OWL 没有「不是函数性」这种说法（没有 `owl:NonFunctionalProperty`），所以
+/// **文件没说不等于文件说了不是**：重导入时要把没说的留在原样，而不是抹掉人在
+/// 页面上认下的那个值。这与 `utopia:temporal`（0031）、`utopia:display`
+/// （0077 决定 4）是同一条规矩——文件声明的照写，没说的不动。
+///
+/// 新建那一路没有「原样」可留，于是 `None` 落成 `false`。
+///
+/// **导入时照词表写下去**：它们是一致性检查的判定依据（0002 R0），也是时态引擎
+/// 自动闭合事实的依据。猜错的方向不同，后果也不同——标错成真会成批造假冲突
+/// （`part_of` 那次 59 条），标错成假则该检出的时态冲突一条都检不到。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Axioms {
+    pub functional: Option<bool>,
+    pub inverse_functional: Option<bool>,
+    pub transitive: Option<bool>,
+    pub symmetric: Option<bool>,
+    pub asymmetric: Option<bool>,
+    pub irreflexive: Option<bool>,
+}
+
+impl Axioms {
+    /// 文件声明的公理与库里现有的不一样吗？**没说的不算数**——
+    /// 只看文件明确声明的那几位，它与旧值不同才算变了
+    pub fn differs_from(&self, old: &RelationAxioms) -> bool {
+        let differs =
+            |declared: Option<bool>, current: bool| declared.is_some_and(|d| d != current);
+        differs(self.functional, old.functional)
+            || differs(self.inverse_functional, old.inverse_functional)
+            || differs(self.transitive, old.transitive)
+            || differs(self.symmetric, old.symmetric)
+            || differs(self.asymmetric, old.asymmetric)
+            || differs(self.irreflexive, old.irreflexive)
+    }
+}
+
 /// 批量建关系/属性时的一行。
 ///
 /// **`functional` / `inverse_functional` 必须照词汇表写下去，不能默认 false。**
@@ -1727,6 +1941,8 @@ pub struct BulkRelation {
     pub temporal: String,
     /// 属性的显示方式（0077）：`{}` = 没有
     pub display: serde_json::Value,
+    /// 单位（导出端写 `utopia:unit`）：`None` = 文件没说
+    pub unit: Option<String>,
 }
 
 /// 一次插完一批关系或属性，返回 key → id。语义同 [`create_entity_types_bulk`]。
@@ -1763,17 +1979,18 @@ pub async fn create_relation_types_bulk(
     let irrefs: Vec<bool> = rows.iter().map(|r| r.irreflexive).collect();
     let temporals: Vec<&str> = rows.iter().map(|r| r.temporal.as_str()).collect();
     let displays: Vec<&serde_json::Value> = rows.iter().map(|r| &r.display).collect();
+    let units: Vec<Option<&str>> = rows.iter().map(|r| r.unit.as_deref()).collect();
     let out: Vec<(Uuid, String)> = sqlx::query_as(
         "INSERT INTO relation_types
              (id, kb_id, key, label, temporal, functional, inverse_functional,
               description, kind, datatype, iri,
-              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display)
+              is_transitive, is_symmetric, is_asymmetric, is_irreflexive, display, unit)
          SELECT gen_random_uuid(), $1, k, l, tm, fu, iv, d, kind, dt, i,
-                tr, sy, asym, irr, disp
+                tr, sy, asym, irr, disp, u
          FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                      $8::bool[], $9::bool[], $10::bool[], $11::bool[], $12::bool[], $13::bool[],
-                     $14::text[], $15::jsonb[])
-              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, disp)
+                     $14::text[], $15::jsonb[], $16::text[])
+              AS t(k, l, d, i, kind, dt, fu, iv, tr, sy, asym, irr, tm, disp, u)
          ON CONFLICT (kb_id, key) DO NOTHING
          RETURNING id, key",
     )
@@ -1792,6 +2009,7 @@ pub async fn create_relation_types_bulk(
     .bind(&irrefs)
     .bind(&temporals)
     .bind(&displays)
+    .bind(&units)
     .fetch_all(pool)
     .await?;
     Ok(out.into_iter().map(|(id, k)| (k, id)).collect())

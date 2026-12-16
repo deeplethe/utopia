@@ -1553,6 +1553,8 @@ export interface OntologyImportSummary {
   sub_property_linked?: number;
   attributes_seen?: number;
   attributes_created?: number;
+  /** 按 IRI 认下的老属性被更新了几条——值类型、单位与公理照本体重写 */
+  attributes_updated?: number;
   /** **按原因分组的计数**，不是一个数：`{no_domain: 3, unknown_domain: 1}`。
    *  跳过一个属性的理由不止一种，而理由才是人下一步要处理的东西 */
   attributes_skipped?: Record<string, number>;
