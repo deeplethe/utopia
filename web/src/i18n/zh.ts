@@ -705,6 +705,7 @@ export const zh: Strings = {
     rssHydrationCounts: (c: { pending: number; queued: number; retrying: number; complete: number; terminal: number }) =>
       `待处理 ${c.pending} · 排队 ${c.queued} · 重试 ${c.retrying} · 完成 ${c.complete} · 终止 ${c.terminal}`,
     repoField: "仓库（owner/name）",
+    githubHostField: "GitHub 主机（可选，用于 GitHub Enterprise，例如 acme.ghe.com；更改主机后需要重新填写令牌）",
     gitlabProjectField: "项目（group/name，可带子组）",
     jiraUrlField: "Jira 地址",
     jiraProjectField: "项目 key",

@@ -239,6 +239,7 @@ export interface SourceView {
     repo?: string;
     /** github_issues：PR 在 GitHub 模型里也是工单，默认不收 */
     include_pull_requests?: boolean;
+    host?: string;
     /** gitlab_issues：合并请求默认不收，与 GitHub 的 PR 同一个理由 */
     include_merge_requests?: boolean;
     /** github_repo / gitlab_repo：给了就整列替换默认的 glob（markdown；隐藏目录、node_modules、vendor） */
