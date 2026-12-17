@@ -94,17 +94,16 @@ export function modelCardStatus(
   testError: string | null,
   save: ModelCardSave,
 ): ModelCardStatus {
-  /* 测试测的永远是**已保存**的那份配置。卡上有没存的修改时，任何测试结果说的都不是
-     表单里这一份——从前改了密钥直接点测试，看到的是旧密钥的「已连通」，或者格子都填着
-     却说 Not configured（#698 的第 2、3 条）。保存失败的报错仍然先说 */
+  /* 测试带着卡上没存的草稿去测（#1509），一编辑就清掉旧结论，所以手上的结论说的就是表单里
+     这一份。没测过的草稿才说「未保存」。保存失败的报错仍然先说 */
   if (save.error)
     return { kind: "note", tone: "text-danger", text: save.error };
-  if (save.dirty) return { kind: "unsaved" };
   if (test)
     return test.ok
       ? { kind: "note", tone: "text-ok", text: test.message }
       : { kind: "note", tone: "text-danger", text: test.message };
   if (testError) return { kind: "note", tone: "text-danger", text: testError };
+  if (save.dirty) return { kind: "unsaved" };
   if (save.saved) return { kind: "saved" };
   return { kind: "idle" };
 }
@@ -1026,7 +1025,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
      别的卡上还作数的结论不受影响 */
   const useCardTest = (card: ModelCard) =>
     // eslint-disable-next-line react-hooks/rules-of-hooks
-    useMutation({ mutationFn: () => api.testSettings(workspaceId, card) });
+    useMutation({ mutationFn: (draft: ModelDraft | undefined) => api.testSettings(workspaceId, card, draft) });
   const tests = {
     chat: useCardTest("chat"),
     embed: useCardTest("embed"),
@@ -1051,7 +1050,8 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
   const startTest = (card: ModelCard) => {
     tests[card].reset();
     saves[card].reset();
-    tests[card].mutate();
+    // 没存的草稿一并带去测，不用先保存（#1509）
+    tests[card].mutate(drafts[card]);
   };
 
   const label = "block text-small font-medium text-ink-2 mb-1";
@@ -1188,7 +1188,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     onClick={() => {
                       startTest("chat");
                     }}
-                    disabled={tests.chat.isPending || saveChat.isPending || !!drafts.chat}
+                    disabled={tests.chat.isPending || saveChat.isPending}
                   >
                     {tests.chat.isPending ? S.settings.testing : S.settings.test}
                   </Button>
@@ -1269,7 +1269,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     onClick={() => {
                       startTest("embed");
                     }}
-                    disabled={tests.embed.isPending || saveEmbed.isPending || !!drafts.embed}
+                    disabled={tests.embed.isPending || saveEmbed.isPending}
                   >
                     {tests.embed.isPending ? S.settings.testing : S.settings.test}
                   </Button>
@@ -1335,7 +1335,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     onClick={() => {
                       startTest("ocr");
                     }}
-                    disabled={tests.ocr.isPending || saveOcr.isPending || !!drafts.ocr}
+                    disabled={tests.ocr.isPending || saveOcr.isPending}
                   >
                     {tests.ocr.isPending ? S.settings.testing : S.settings.test}
                   </Button>
@@ -1428,7 +1428,7 @@ function WorkspaceSettings({ workspaceId, tab }: { workspaceId: string; tab: str
                     onClick={() => {
                       startTest("transcribe");
                     }}
-                    disabled={tests.transcribe.isPending || saveTranscribe.isPending || !!drafts.transcribe}
+                    disabled={tests.transcribe.isPending || saveTranscribe.isPending}
                   >
                     {tests.transcribe.isPending ? S.settings.testing : S.settings.test}
                   </Button>

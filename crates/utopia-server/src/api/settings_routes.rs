@@ -338,17 +338,107 @@ pub struct TestQuery {
     pub card: Option<ModelCard>,
 }
 
+/// 测试时带来的、还没保存的那张卡（#1509）。字段名同 GET 的视图；缺席的字段用已保存的值，
+/// 空的密钥也用已保存的——页面从来拿不到存着的密钥，只知道 `has_*_key`
+#[derive(Deserialize)]
+pub struct DraftSettings {
+    pub chat_base_url: Option<String>,
+    pub chat_api_key: Option<String>,
+    pub chat_model: Option<String>,
+    pub chat_reasoning_effort: Option<String>,
+    pub embed_base_url: Option<String>,
+    pub embed_api_key: Option<String>,
+    pub embed_model: Option<String>,
+    pub ocr_provider: Option<String>,
+    pub ocr_base_url: Option<String>,
+    pub ocr_api_key: Option<String>,
+    pub ocr_backend: Option<String>,
+    pub ocr_model: Option<String>,
+    pub transcribe_base_url: Option<String>,
+    pub transcribe_api_key: Option<String>,
+    pub transcribe_model: Option<String>,
+}
+
+impl DraftSettings {
+    /// 按保存时的规矩把草稿盖在已保存的那行上，只在内存里：空串 = 清掉，空密钥 = 留旧的，
+    /// 换了读扫描件的供应商旧密钥不跟过去（同 `upsert_ocr`）
+    fn over(self, saved: Option<LlmSettings>, workspace_id: Uuid) -> LlmSettings {
+        fn nonempty(v: String) -> Option<String> {
+            Some(v.trim().to_string()).filter(|v| !v.is_empty())
+        }
+        fn value(to: &mut Option<String>, v: Option<String>) {
+            if let Some(v) = v {
+                *to = nonempty(v);
+            }
+        }
+        fn key(to: &mut Option<String>, v: Option<String>) {
+            if let Some(k) = v.and_then(nonempty) {
+                *to = Some(k);
+            }
+        }
+        let mut s = saved.unwrap_or_else(|| LlmSettings {
+            workspace_id,
+            chat_base_url: None,
+            chat_api_key: None,
+            chat_model: None,
+            embed_base_url: None,
+            embed_api_key: None,
+            embed_model: None,
+            embed_dim: None,
+            updated_at: chrono::Utc::now(),
+            ocr_base_url: None,
+            ocr_api_key: None,
+            ocr_backend: None,
+            ocr_provider: "mineru".into(),
+            ocr_model: None,
+            transcribe_base_url: None,
+            transcribe_api_key: None,
+            transcribe_model: None,
+            chat_reasoning_effort: None,
+        });
+        value(&mut s.chat_base_url, self.chat_base_url);
+        key(&mut s.chat_api_key, self.chat_api_key);
+        value(&mut s.chat_model, self.chat_model);
+        value(&mut s.chat_reasoning_effort, self.chat_reasoning_effort);
+        value(&mut s.embed_base_url, self.embed_base_url);
+        key(&mut s.embed_api_key, self.embed_api_key);
+        value(&mut s.embed_model, self.embed_model);
+        if let Some(p) = self.ocr_provider.and_then(nonempty) {
+            if p != s.ocr_provider {
+                s.ocr_api_key = None;
+                s.ocr_provider = p;
+            }
+        }
+        value(&mut s.ocr_base_url, self.ocr_base_url);
+        key(&mut s.ocr_api_key, self.ocr_api_key);
+        value(&mut s.ocr_backend, self.ocr_backend);
+        value(&mut s.ocr_model, self.ocr_model);
+        value(&mut s.transcribe_base_url, self.transcribe_base_url);
+        key(&mut s.transcribe_api_key, self.transcribe_api_key);
+        value(&mut s.transcribe_model, self.transcribe_model);
+        s
+    }
+}
+
 /// 连通性测试：对话按任务的三种请求形状各试一次（见 [`chat_checks`]）；embedding 试算一条并
 /// 返回维度；版面识别服务问一声健康。带 `?card=`（[`ModelCard`]）只测那一张卡，回来的也只有
 /// 那一项；不带就四张都测（#1424）。
+///
+/// 带了 [`DraftSettings`] 就测草稿盖在已保存值上的那一份（#1509）：先试再存，试的这份不进库，
+/// 正在跑的任务也不会换到一份还没验证的配置上。两条路都不写库
 pub async fn test(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(workspace_id): Path<Uuid>,
     Query(q): Query<TestQuery>,
+    draft: Option<Json<DraftSettings>>,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::workspaces::require_role(&state.pool, user.id, workspace_id, Role::Admin).await?;
     let s = utopia_store::settings::get(&state.pool, workspace_id).await?;
+    let s = match draft {
+        Some(Json(d)) => Some(d.over(s, workspace_id)),
+        None => s,
+    };
     Ok(Json(probe(s.as_ref(), q.card).await))
 }
 
@@ -578,5 +668,79 @@ mod tests {
         let cards: Vec<_> = all.as_object().unwrap().keys().collect();
         assert_eq!(cards, ["chat", "embed", "ocr", "transcribe"], "{all}");
         assert_eq!(bodies(&chat).await.len(), 3);
+    }
+
+    /// #1509：测试带着没存的对话卡，问的是草稿里的端点，空密钥用存着的那把，库里那行一字不动
+    #[tokio::test]
+    async fn a_draft_is_tested_without_being_saved() -> anyhow::Result<()> {
+        use tower::ServiceExt;
+        let Some(url) = utopia_store::test_db::url() else {
+            return Ok(());
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        utopia_store::db::migrate(&pool).await?;
+        let [org, ws, admin] = [(); 3].map(|_| uuid::Uuid::now_v7());
+        sqlx::raw_sql(&format!(
+            "INSERT INTO organizations(id,name) VALUES ('{org}','draft-test');
+             INSERT INTO workspaces(id,org_id,name) VALUES ('{ws}','{org}','draft-test');
+             INSERT INTO users(id,org_id,email,display_name,password_hash)
+                 VALUES ('{admin}','{org}','{admin}@draft.test','Admin','unused');
+             INSERT INTO memberships(user_id,workspace_id,role) VALUES ('{admin}','{ws}','admin');"
+        ))
+        .execute(&pool)
+        .await?;
+        let (saved, draft) = (endpoint(false).await, endpoint(false).await);
+        utopia_store::settings::upsert(
+            &pool,
+            ws,
+            Some(&saved.uri()),
+            Some("stored-key"),
+            Some("saved-model"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        let row = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT to_jsonb(s)::text FROM llm_settings s WHERE workspace_id = $1",
+            )
+            .bind(ws)
+            .fetch_one(&pool)
+        };
+        let before = row().await?;
+
+        let dir = tempfile::tempdir()?;
+        let cfg = utopia_core::config::AppConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let search = std::sync::Arc::new(utopia_search::SearchIndex::open(
+            &dir.path().join("search"),
+        )?);
+        let state = crate::state::AppState::new(pool.clone(), &cfg, search, "test-only".into());
+        let token = crate::auth::issue_token(&state, admin)?;
+        let body = serde_json::json!({
+            "chat_base_url": draft.uri(), "chat_model": "draft-model", "chat_api_key": "" });
+        let request =
+            axum::http::Request::post(format!("/api/v1/workspaces/{ws}/settings/test?card=chat"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))?;
+        let response = crate::api::router(state, &cfg).oneshot(request).await?;
+        assert_eq!(response.status(), 200);
+        let out: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await?,
+        )?;
+        assert_eq!(out["chat"]["checks"]["plain"]["ok"], true, "{out}");
+
+        assert!(bodies(&saved).await.is_empty());
+        let sent = draft.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(bodies(&draft).await[0]["model"], "draft-model");
+        assert_eq!(sent[0].headers["authorization"], "Bearer stored-key");
+        assert_eq!(row().await?, before, "a draft test writes nothing");
+        Ok(())
     }
 }

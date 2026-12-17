@@ -48,14 +48,17 @@ describe("model card status", () => {
     ).toEqual({ kind: "saved" });
   });
 
-  it("says unsaved when the card was edited, whatever the last test said", () => {
-    // #698：改了密钥直接点测试，看到的是旧配置的「已连通」
+  it("shows the test of an unsaved draft, and says unsaved until it is tested", () => {
+    // #1509：测试带着草稿去测，结论说的就是表单里这一份
     expect(
       modelCardStatus(
         { ok: true, message: "Reachable and authenticated (OK)" },
         null,
         { error: null, saved: false, dirty: true },
       ),
+    ).toEqual({ kind: "note", tone: "text-ok", text: "Reachable and authenticated (OK)" });
+    expect(
+      modelCardStatus(null, null, { error: null, saved: false, dirty: true }),
     ).toEqual({ kind: "unsaved" });
     // 保存失败的报错仍然先说
     expect(
