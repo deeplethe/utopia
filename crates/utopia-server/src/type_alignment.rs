@@ -158,16 +158,27 @@ pub async fn align_types_reasking(state: &AppState, kb_id: Uuid, reask: u32) -> 
         .bind(kb_id.to_string())
         .execute(&mut *guard)
         .await;
-    result
+    // 跑着时来了新活，放了锁才排下一轮：锁还没放就排，空着的 worker 当场领走它、
+    // 拿不到锁就跳过，这一轮就丢了，再没人排（#1609）
+    if result? {
+        utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            "align_types",
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
+/// 拿着锁跑的一轮。回 `true` 是要立刻再跑一轮，由调用方放锁之后排。
 async fn align_types_locked(
     state: &AppState,
     kb_id: Uuid,
     reask: u32,
     settings: &utopia_core::models::LlmSettings,
     client: &utopia_llm::LlmClient,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let pool = &state.pool;
     // 先把已绑上的类补到它的类别词下还没有类的实体上：判定落下时的投影只看得见那一刻
     // 的实体，之后抽出来的（判定期间还在抽的那几篇）落成没有类的；这里每轮补一次，
@@ -249,7 +260,7 @@ async fn align_types_locked(
                 .await?;
             }
         }
-        return Ok(());
+        return Ok(false);
     }
 
     let (mut bound, mut none, mut undecided, mut skipped) = (0usize, 0usize, 0usize, 0usize);
@@ -452,8 +463,8 @@ async fn align_types_locked(
     finish(state, kb_id, reask, changed, failed, unanswered).await
 }
 
-/// 一轮的收尾：有新活就立刻再排一轮；没判完的延时再问，次数有上限；不再排自己时才排
-/// 短语对齐。
+/// 一轮的收尾：有新活就回 `true`，调用方放锁后立刻再排一轮；没判完的延时再问，次数
+/// 有上限；不再排自己时才排短语对齐。
 async fn finish(
     state: &AppState,
     kb_id: Uuid,
@@ -461,7 +472,7 @@ async fn finish(
     changed: bool,
     failed: usize,
     unanswered: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let pool = &state.pool;
     // 本轮没判完的（调用失败、回复读不出、模型漏答了几个 id）自己再排，最多 MAX_REASK 次，
     // 每次多等一会。从前只有失败的批次会再排，漏答的词就只能等下一篇文档来排——最后
@@ -473,12 +484,6 @@ async fn finish(
     // 次数用尽那一支也排：判定不会再变了
     let mut another_round = false;
     if changed {
-        utopia_store::jobs::enqueue_unless_queued(
-            pool,
-            "align_types",
-            serde_json::json!({ "kb_id": kb_id }),
-        )
-        .await?;
         another_round = true;
     } else if unfinished && reask < MAX_REASK {
         let delay = std::time::Duration::from_secs(20 * u64::from(reask + 1));
@@ -503,9 +508,9 @@ async fn finish(
         )
         .await?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(test)]
 #[path = "type_alignment_tests.rs"]
-mod tests;
+pub(crate) mod tests;
