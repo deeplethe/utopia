@@ -941,6 +941,47 @@ async fn an_edit_during_the_model_request_leaves_the_decision_stale() -> anyhow:
     run
 }
 
+/// #1609：同类别词对齐，再排的下一轮要等这一轮放了锁才排，空着的 worker 领走它时
+/// 拿得到锁
+#[tokio::test]
+async fn the_follow_up_round_is_queued_after_the_lock_is_released() -> anyhow::Result<()> {
+    let Some(f) = Fx::new().await? else {
+        return Ok(());
+    };
+    let run = async {
+        f.model
+            .hold
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        f.script(none());
+        let state = f.state.clone();
+        let kb = f.kb;
+        let worker = tokio::spawn(async move { align_phrases_reasking(&state, kb, 0).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            f.model.entered.notified(),
+        )
+        .await?;
+        sqlx::query("UPDATE relation_types SET description='NEW definition', updated_at=clock_timestamp() WHERE id=$1")
+            .bind(f.based_in)
+            .execute(&f.pool)
+            .await?;
+        let released = crate::type_alignment::tests::released_before_queueing(
+            &f.pool,
+            &f.model.release,
+            "align_phrases",
+            f.kb,
+        )
+        .await?;
+        worker.await??;
+        assert!(released, "the follow-up was queued under the lock");
+        assert_eq!(f.queued().await?, vec!["align_phrases".to_string()]);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
 #[tokio::test]
 async fn a_person_decision_made_during_the_request_is_not_overwritten() -> anyhow::Result<()> {
     let Some(f) = Fx::new().await? else {

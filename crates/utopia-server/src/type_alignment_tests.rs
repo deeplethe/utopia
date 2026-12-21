@@ -870,6 +870,77 @@ async fn an_edit_during_the_model_request_is_asked_again() -> anyhow::Result<()>
     run
 }
 
+/// #1609：一轮跑着时来了新活，它给自己排的下一轮要等放了锁才排。锁还没放就排的话，
+/// 空着的 worker 当场领走它、拿不到锁就跳过，这一轮就丢了
+#[tokio::test]
+async fn the_follow_up_round_is_queued_after_the_lock_is_released() -> anyhow::Result<()> {
+    let Some(f) = Fx::new(vec![vote(None), vote(None)]).await? else {
+        return Ok(());
+    };
+    let run = async {
+        f.model
+            .hold
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = f.state.clone();
+        let kb = f.kb;
+        let worker = tokio::spawn(async move { align_types_reasking(&state, kb, 0).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            f.model.entered.notified(),
+        )
+        .await?;
+        // 模型还在答，定义改了：这一轮收尾要再排一轮
+        sqlx::query("UPDATE entity_types SET description='NEW definition', updated_at=clock_timestamp() WHERE id=$1")
+            .bind(f.class)
+            .execute(&f.pool)
+            .await?;
+        let released =
+            released_before_queueing(&f.pool, &f.model.release, "align_types", f.kb).await?;
+        worker.await??;
+        anyhow::ensure!(released, "the follow-up was queued under the lock");
+        anyhow::ensure!(align_types_jobs(&f).await? == vec![None]);
+        anyhow::Ok(())
+    }
+    .await;
+    f.cleanup().await?;
+    run
+}
+
+/// 锁住 jobs 表再放走模型，这一轮收尾一写 jobs 就停在那里。停住时别的连接十秒内拿得到
+/// `kind` 这把锁，就是放了锁才排的任务；拿到了马上放
+pub(crate) async fn released_before_queueing(
+    pool: &sqlx::PgPool,
+    model: &tokio::sync::Notify,
+    kind: &str,
+    kb: Uuid,
+) -> anyhow::Result<bool> {
+    let mut jobs = pool.begin().await?;
+    sqlx::query("LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *jobs)
+        .await?;
+    model.notify_one();
+    let mut conn = pool.acquire().await?;
+    let mut released = false;
+    for _ in 0..500 {
+        released = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1), hashtext($2))")
+            .bind(kind)
+            .bind(kb.to_string())
+            .fetch_one(&mut *conn)
+            .await?;
+        if released {
+            sqlx::query("SELECT pg_advisory_unlock(hashtext($1), hashtext($2))")
+                .bind(kind)
+                .bind(kb.to_string())
+                .execute(&mut *conn)
+                .await?;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    jobs.commit().await?;
+    Ok(released)
+}
+
 async fn align_types_jobs(f: &Fx) -> anyhow::Result<Vec<Option<i64>>> {
     Ok(sqlx::query_scalar(
         "SELECT (payload->>'reask')::bigint FROM jobs

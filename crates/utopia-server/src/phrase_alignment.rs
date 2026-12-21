@@ -741,7 +741,16 @@ pub async fn align_phrases_reasking(
         .bind(kb_id.to_string())
         .execute(&mut *guard)
         .await;
-    result
+    // 放了锁才排下一轮，理由同类别词对齐（#1609）
+    if result? {
+        utopia_store::jobs::enqueue_unless_queued(
+            pool,
+            "align_phrases",
+            serde_json::json!({ "kb_id": kb_id }),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// 对齐收尾：没绑上的形状够多，叫本体代理来看（0061 决定 2）。代理自己跳过提过的，
@@ -765,13 +774,14 @@ async fn queue_ontology_agent_if_unbound(pool: &sqlx::PgPool, kb_id: Uuid) -> an
     Ok(())
 }
 
+/// 拿着锁跑的一轮。回 `true` 是要立刻再跑一轮，由调用方放锁之后排。
 async fn align_phrases_locked(
     state: &AppState,
     kb_id: Uuid,
     reask: u32,
     settings: &utopia_core::models::LlmSettings,
     client: &utopia_llm::LlmClient,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let pool = &state.pool;
     let props = utopia_store::ontology::relation_type_views(pool, kb_id).await?;
     let classes = utopia_store::graph::entity_types(pool, kb_id).await?;
@@ -843,7 +853,7 @@ async fn align_phrases_locked(
         }
         // 空本体正是需要本体代理的时候：照样数未绑签名、够了就排它，本体才长得出来
         queue_ontology_agent_if_unbound(pool, kb_id).await?;
-        return Ok(());
+        return Ok(false);
     }
 
     let keys_of = |ids: &[Uuid]| -> Vec<&str> {
@@ -1466,13 +1476,9 @@ async fn align_phrases_locked(
         queue_ontology_agent_if_unbound(pool, kb_id).await?;
     }
     if changed {
-        utopia_store::jobs::enqueue_unless_queued(
-            pool,
-            "align_phrases",
-            serde_json::json!({ "kb_id": kb_id }),
-        )
-        .await?;
-    } else if unfinished && reask < MAX_REASK {
+        return Ok(true);
+    }
+    if unfinished && reask < MAX_REASK {
         let delay = std::time::Duration::from_secs(20 * u64::from(reask + 1));
         tracing::info!(%kb_id, failed, unanswered, reask = reask + 1, delay_secs = delay.as_secs(), "短语对齐没判完，稍后再问");
         utopia_store::jobs::enqueue_unless_pending(
@@ -1485,7 +1491,7 @@ async fn align_phrases_locked(
     } else if unfinished {
         tracing::warn!(%kb_id, failed, unanswered, reask, "短语对齐问了几轮仍没判完，等下一篇文档或本体改动再问");
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
