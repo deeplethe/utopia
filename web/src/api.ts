@@ -2882,8 +2882,13 @@ export const api = {
       },
     ),
 
-  /** 只测 `card` 那一张卡，回来的也只有那一项（#1424） */
-  testSettings: (workspaceId: string, card: "chat" | "embed" | "ocr" | "transcribe") =>
+  /** 只测 `card` 那一张卡，回来的也只有那一项（#1424）。带 `draft` 就测盖上这张卡未保存修改的那一份，
+   *  什么都不存；密钥格留空用已存的那把（#1509） */
+  testSettings: (
+    workspaceId: string,
+    card: "chat" | "embed" | "ocr" | "transcribe",
+    draft?: Partial<Record<string, string>>,
+  ) =>
     request<{
       /** `ok` only when all three request shapes the jobs send pass; `checks` has each one (#1354) */
       chat?: {
@@ -2895,7 +2900,10 @@ export const api = {
       embed?: { ok: boolean; dim?: number; error?: string };
       ocr?: { ok: boolean; version?: string | null; error?: string };
       transcribe?: { ok: boolean; error?: string };
-    }>(`/api/v1/workspaces/${workspaceId}/settings/test?card=${card}`, { method: "POST" }),
+    }>(`/api/v1/workspaces/${workspaceId}/settings/test?card=${card}`, {
+      method: "POST",
+      body: draft && JSON.stringify(draft),
+    }),
   /** 读扫描件的服务、转写模型各自一个保存：存它们不碰对话与嵌入那几列。
    *  `requeued`：因为缺它而等着的文件，这一存重新排进了处理队列几份 */
   saveOcrSettings: (
