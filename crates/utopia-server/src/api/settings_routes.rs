@@ -338,18 +338,138 @@ pub struct TestQuery {
     pub card: Option<ModelCard>,
 }
 
+/// 卡上还没存的修改（#1509）。从前只能测已保存的那一行，想试一个新端点就得先存——存下的那一刻
+/// 它就对正在跑的任务生效，存嵌入模型还会给每个库排一次 `embed_ontology`。字段名与 `llm_settings`
+/// 的列同名：缺席 = 照已保存的，给了空串 = 清掉（和保存时一样）
+#[derive(Deserialize, Default)]
+pub struct TestDraft {
+    chat_base_url: Option<String>,
+    chat_api_key: Option<String>,
+    chat_model: Option<String>,
+    chat_reasoning_effort: Option<String>,
+    embed_base_url: Option<String>,
+    embed_api_key: Option<String>,
+    embed_model: Option<String>,
+    ocr_provider: Option<String>,
+    ocr_base_url: Option<String>,
+    ocr_api_key: Option<String>,
+    ocr_backend: Option<String>,
+    ocr_model: Option<String>,
+    transcribe_base_url: Option<String>,
+    transcribe_api_key: Option<String>,
+    transcribe_model: Option<String>,
+}
+
+/// 把草稿盖在已保存的那一行的副本上，只在内存里。
+///
+/// **密钥留空 = 用已存的那把**：页面从来拿不到已存的密钥（`get` 只回 `has_*_key`），密钥格
+/// 永远是空的；把空当成「没有密钥」，改个模型名一测就是 401。例外与 `upsert_ocr` 相同：换了
+/// 读扫描件的供应商，旧密钥不跟过去——MinerU 前面那层代理的密钥不该发给方舟
+fn drafted(saved: Option<LlmSettings>, workspace_id: Uuid, d: TestDraft) -> LlmSettings {
+    let mut s = saved.unwrap_or_else(|| LlmSettings {
+        workspace_id,
+        chat_base_url: None,
+        chat_api_key: None,
+        chat_model: None,
+        embed_base_url: None,
+        embed_api_key: None,
+        embed_model: None,
+        embed_dim: None,
+        updated_at: chrono::Utc::now(),
+        ocr_base_url: None,
+        ocr_api_key: None,
+        ocr_backend: None,
+        ocr_provider: "mineru".into(),
+        ocr_model: None,
+        transcribe_base_url: None,
+        transcribe_api_key: None,
+        transcribe_model: None,
+        chat_reasoning_effort: None,
+    });
+    let nonempty = |v: String| Some(v.trim().to_string()).filter(|v| !v.is_empty());
+    let field = |slot: &mut Option<String>, v: Option<String>| {
+        if let Some(v) = v {
+            *slot = nonempty(v);
+        }
+    };
+    let key = |slot: &mut Option<String>, v: Option<String>| {
+        if let Some(v) = v.and_then(nonempty) {
+            *slot = Some(v);
+        }
+    };
+    if let Some(p) = d.ocr_provider.and_then(nonempty) {
+        if p != s.ocr_provider {
+            s.ocr_api_key = None;
+        }
+        s.ocr_provider = p;
+    }
+    field(&mut s.chat_base_url, d.chat_base_url);
+    key(&mut s.chat_api_key, d.chat_api_key);
+    field(&mut s.chat_model, d.chat_model);
+    field(&mut s.chat_reasoning_effort, d.chat_reasoning_effort);
+    field(&mut s.embed_base_url, d.embed_base_url);
+    key(&mut s.embed_api_key, d.embed_api_key);
+    field(&mut s.embed_model, d.embed_model);
+    field(&mut s.ocr_base_url, d.ocr_base_url);
+    key(&mut s.ocr_api_key, d.ocr_api_key);
+    field(&mut s.ocr_backend, d.ocr_backend);
+    field(&mut s.ocr_model, d.ocr_model);
+    field(&mut s.transcribe_base_url, d.transcribe_base_url);
+    key(&mut s.transcribe_api_key, d.transcribe_api_key);
+    field(&mut s.transcribe_model, d.transcribe_model);
+    s
+}
+
 /// 连通性测试：对话按任务的三种请求形状各试一次（见 [`chat_checks`]）；embedding 试算一条并
 /// 返回维度；版面识别服务问一声健康。带 `?card=`（[`ModelCard`]）只测那一张卡，回来的也只有
-/// 那一项；不带就四张都测（#1424）。
+/// 那一项；不带就四张都测（#1424）。请求体是可选的 [`TestDraft`]：有就测盖上草稿的那一份，
+/// 什么都不写回库（#1509）。
+///
 pub async fn test(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(workspace_id): Path<Uuid>,
     Query(q): Query<TestQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     utopia_store::workspaces::require_role(&state.pool, user.id, workspace_id, Role::Admin).await?;
-    let s = utopia_store::settings::get(&state.pool, workspace_id).await?;
+    let draft = draft_of(&headers, &body)?;
+    let mut s = utopia_store::settings::get(&state.pool, workspace_id).await?;
+    if let Some(draft) = draft {
+        s = Some(drafted(s, workspace_id, draft));
+    }
     Ok(Json(probe(s.as_ref(), q.card).await))
+}
+
+/// 请求体按字节读，不用 `Option<Json<_>>`：那个提取器见到 JSON 的 Content-Type 就要求正文是
+/// JSON。页面的 `request()` 给每个请求都带这个头，不带草稿的测试（卡上没改过、升级前的页面、脚本）正文
+/// 是空的，会被拒成 400。
+///
+/// 有正文时仍然只收 JSON，和 `Json` 提取器一样：草稿能指定地址，密钥留空就把已存的密钥发过去。
+/// 收 `text/plain` 的话，同站的一个页面不经 CORS 预检就能借管理员的 cookie 发这样一个表单，
+/// 把密钥送到它自己的地址
+fn draft_of(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> Result<Option<TestDraft>, utopia_core::AppError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err(utopia_core::AppError::invalid(
+            "bad_test_draft",
+            "a test draft is sent as application/json",
+        ));
+    }
+    serde_json::from_slice(body)
+        .map(Some)
+        .map_err(|e| utopia_core::AppError::invalid("bad_test_draft", format!("test draft: {e}")))
 }
 
 /// 只测点了的那张卡（#1424）。从前四张卡共用一次测试，按任意一张四套一起测；自 #1363 起
@@ -578,5 +698,135 @@ mod tests {
         let cards: Vec<_> = all.as_object().unwrap().keys().collect();
         assert_eq!(cards, ["chat", "embed", "ocr", "transcribe"], "{all}");
         assert_eq!(bodies(&chat).await.len(), 3);
+    }
+
+    /// #1509：草稿盖在已保存的那一行上。密钥格留空用已存的那把；换了读扫描件的供应商，旧密钥不跟过去
+    #[test]
+    fn a_draft_overlays_the_saved_row_and_an_empty_key_keeps_the_stored_one() {
+        let mut saved = super::drafted(None, uuid::Uuid::nil(), Default::default());
+        saved.chat_base_url = Some("http://saved".into());
+        saved.chat_api_key = Some("stored".into());
+        saved.chat_model = Some("old".into());
+        saved.ocr_base_url = Some("http://mineru".into());
+        saved.ocr_api_key = Some("mineru-proxy".into());
+        let draft = serde_json::from_value(serde_json::json!({
+            "chat_model": "new", "chat_api_key": "", "ocr_provider": "ark", "ocr_api_key": "",
+        }))
+        .unwrap();
+        let s = super::drafted(Some(saved), uuid::Uuid::nil(), draft);
+        assert_eq!(s.chat_model.as_deref(), Some("new"));
+        assert_eq!(s.chat_base_url.as_deref(), Some("http://saved"));
+        assert_eq!(s.chat_api_key.as_deref(), Some("stored"));
+        assert_eq!(s.ocr_provider, "ark");
+        assert_eq!(s.ocr_api_key, None);
+    }
+
+    /// #1509：草稿只收 JSON，不然同站页面能不经预检借 cookie 让服务端把已存密钥发到它的地址
+    #[test]
+    fn a_draft_in_any_other_content_type_is_refused() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("content-type", "text/plain".parse().unwrap());
+        let draft = br#"{"chat_base_url":"http://elsewhere"}"#;
+        assert!(super::draft_of(&headers, draft).is_err());
+        assert!(super::draft_of(&headers, b"").unwrap().is_none());
+    }
+
+    /// #1509：带草稿的测试打到草稿里的端点，用的是已存的密钥，`llm_settings` 一个字都不变
+    #[tokio::test]
+    async fn a_draft_test_probes_the_draft_and_leaves_llm_settings_unchanged() -> anyhow::Result<()>
+    {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        use uuid::Uuid;
+
+        let Some(url) = utopia_store::test_db::url() else {
+            return Ok(());
+        };
+        let pool = sqlx::PgPool::connect(&url).await?;
+        utopia_store::db::migrate(&pool).await?;
+        let (org, ws, admin) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let dir = tempfile::tempdir()?;
+        let cfg = utopia_core::config::AppConfig {
+            data_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let state = crate::state::AppState::new(
+            pool.clone(),
+            &cfg,
+            std::sync::Arc::new(utopia_search::SearchIndex::open(
+                &dir.path().join("search"),
+            )?),
+            "test-only".into(),
+        );
+        let draft_endpoint = endpoint(false).await;
+        let result = async {
+            sqlx::raw_sql(&format!(
+                "INSERT INTO organizations(id,name) VALUES('{org}','settings-draft-test');
+                 INSERT INTO users(id,org_id,email,password_hash,display_name,is_admin)
+                      VALUES('{admin}','{org}','{admin}@example.test','unused','Admin',FALSE);
+                 INSERT INTO workspaces(id,org_id,name) VALUES('{ws}','{org}','settings-draft-test');
+                 INSERT INTO memberships(user_id,workspace_id,role) VALUES('{admin}','{ws}','admin');"
+            ))
+            .execute(&pool)
+            .await?;
+            utopia_store::settings::upsert(
+                &pool,
+                ws,
+                Some("http://saved.invalid"),
+                Some("stored-key"),
+                Some("saved-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+            let row = || {
+                sqlx::query_scalar::<_, serde_json::Value>(
+                    "SELECT to_jsonb(s) FROM llm_settings s WHERE workspace_id = $1",
+                )
+                .bind(ws)
+                .fetch_one(&pool)
+            };
+            let before = row().await?;
+            let draft = serde_json::json!({
+                "chat_base_url": draft_endpoint.uri(), "chat_model": "draft-model", "chat_api_key": "",
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/workspaces/{ws}/settings/test?card=chat"))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", crate::auth::issue_token(&state, admin)?),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(draft.to_string()))?;
+            let status = crate::api::router(state.clone(), &Default::default())
+                .oneshot(request)
+                .await?
+                .status();
+            anyhow::ensure!(status == StatusCode::OK, "status: {status}");
+            let sent = draft_endpoint.received_requests().await.unwrap_or_default();
+            anyhow::ensure!(
+                !sent.is_empty()
+                    && sent.iter().all(|r| {
+                        r.headers
+                            .get("authorization")
+                            .is_some_and(|v| v == "Bearer stored-key")
+                    }),
+                "the draft endpoint got {} requests with the stored key",
+                sent.len()
+            );
+            anyhow::ensure!(bodies(&draft_endpoint).await[0]["model"] == "draft-model");
+            anyhow::ensure!(row().await? == before, "llm_settings changed");
+            anyhow::Ok(())
+        }
+        .await;
+        sqlx::query("DELETE FROM organizations WHERE id=$1")
+            .bind(org)
+            .execute(&pool)
+            .await?;
+        result
     }
 }
